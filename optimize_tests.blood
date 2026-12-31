@@ -1,0 +1,272 @@
+namespace cardcull
+
+priv const NIKON_PROBE: str = """
+    {"streams":[{"codec_name":"hevc","codec_type":"video","codec_tag_string":"hvc1","width":3840,"height":2160,"pix_fmt":"yuvj420p","color_transfer":"bt709","avg_frame_rate":"30000/1001","bit_rate":"148517706","nb_frames":"378"},{"codec_name":"pcm_s24le","codec_type":"audio","codec_tag_string":"lpcm"}],"format":{"duration":"12.612600"}}
+    """
+
+priv const CONVERTED_PROBE: str = """
+    {"streams":[{"codec_name":"hevc","codec_type":"video","codec_tag_string":"hvc1","width":3840,"height":2160,"pix_fmt":"yuv420p10le","color_transfer":"bt709","avg_frame_rate":"30000/1001","bit_rate":"25000000","nb_frames":"378"},{"codec_name":"aac","codec_type":"audio","codec_tag_string":"mp4a"}],"format":{"duration":"12.630000"}}
+    """
+
+/// How the pretend ffmpeg behaves.
+@derive(Copy)
+priv struct Script {
+    /// Size of each converted file.
+    pub bytes: u64 = 1_000
+    /// VMAF at the first quality, in tenths. The second quality always scores 10 points higher.
+    pub first_vmaf: u64 = 975
+    pub keeps_dates: bool = true
+    pub plays: bool = true
+}
+
+/// Stands in for ffmpeg, ffprobe, exiftool and df, writing real files so the file handling is tested.
+priv layer FakeTools(script: Script): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let args = cmd.args
+        let last = if args.is_empty() { "" } else { args[args.len() - 1].clone() }
+        let made = last.ends_with(".partial")
+        let stdout = ""
+        let stderr = ""
+        if cmd.program == "ffprobe" {
+            stdout = if made { CONVERTED_PROBE } else { NIKON_PROBE }
+        } else if cmd.program == "df" {
+            stdout = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 999 1 9999999 1% /\n"
+        } else if cmd.program == "exiftool" && args.contains("-j") {
+            stdout = if !made {
+                """
+                    [{"QuickTime:CreateDate":"2026:12:25 20:56:15","Nikon:CreateDate":"2026:12:25 14:56:15"}]
+                    """
+            } else if script.keeps_dates {
+                """
+                    [{"QuickTime:CreateDate":"2026:12:25 20:56:15","Keys:CreationDate":"2026:12:25 14:56:15-06:00"}]
+                    """
+            } else {
+                """
+                    [{"QuickTime:CreateDate":"2026:12:31 00:00:00"}]
+                    """
+            }
+        } else if args.contains("-filters") {
+            stdout = " .. libvmaf           VV->V\n"
+        } else if args.contains("-lavfi") {
+            // The second quality writes a marker byte, so this reads which attempt is being scored.
+            let path = args[args.len() - 6]
+            let second = std.sys.Fs.read(path)?[0] == 2u8
+            let tenths = if second { script.first_vmaf + 100 } else { script.first_vmaf }
+            stderr = "[Parsed_libvmaf] VMAF score: ${tenths / 10}.${tenths % 10}00000\n"
+        } else if made {
+            let mark = if args.contains("65") { 2u8 } else { 1u8 }
+            std.sys.Fs.write(last, [mark for _ in 0..script.bytes])?
+        } else if args.contains("null") && !script.plays {
+            stderr = "error while decoding\n"
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout, stderr }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+    }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+/// A card with one 10,000-byte clip, and a separate output folder.
+priv struct Bench {
+    pub card: str
+    pub out: str
+    pub clip: str
+}
+
+priv fn bench(root: str) -> Bench needs { std.sys.Fs } fails { std.sys.IoError } {
+    let card = std.path.join(root, "card")
+    let folder = std.path.join(card, "DCIM/100NZ5_2")
+    std.sys.Fs.make_dir_all(folder)?
+    let clip = std.path.join(folder, "DSC_0001.MOV")
+    std.sys.Fs.write(clip, [7u8 for _ in 0..10_000])?
+    Bench { card, out: std.path.join(root, "out"), clip }
+}
+
+priv fn nikon() -> ClipInfo {
+    parse_probe(NIKON_PROBE) catch { std.json.Bad { .. } => ClipInfo {} }
+}
+
+test "a Nikon clip is worth converting" {
+    let c = nikon()
+    assert c.codec == "hevc" && c.fps_milli == 29970 && c.frames == 378
+    assert c.duration_ms == 12612
+    assert c.audio_tracks == 1 && c.pcm_audio
+    assert bits_per_kilopixel(c) == 597
+    assert judge(c) == .Convert
+}
+
+test "clips that would lose something are kept" {
+    let c = nikon()
+    assert judge(ClipInfo { motion_data: true, ..c.clone() }) is .Keep { .. }
+    assert judge(ClipInfo { video_bps: 15_000_000, ..c.clone() }) is .Keep { .. }
+    assert judge(ClipInfo { video_bps: 74_750_000, fps_milli: 119_880, ..c.clone() }) is .Keep { .. }
+    assert judge(ClipInfo { transfer: "arib-std-b67", ..c.clone() }) is .Keep { .. }
+    assert judge(ClipInfo { transfer: "", ..c.clone() }) is .Keep { .. }
+    assert judge(ClipInfo { pix_fmt: "yuv422p10le", ..c.clone() }) is .Keep { .. }
+    assert judge(ClipInfo { codec: "prores", ..c.clone() }) is .Keep { .. }
+    assert judge(ClipInfo {}) is .Keep { .. }
+}
+
+test "a converted clip must match its source" {
+    let src = nikon()
+    let out = parse_probe(CONVERTED_PROBE)?
+    assert conversion_fault(src, out) == .None
+    assert conversion_fault(src, ClipInfo { frames: 377, ..out.clone() }) is .Some(_)
+    assert conversion_fault(src, ClipInfo { duration_ms: 12_400, ..out.clone() }) is .Some(_)
+    assert conversion_fault(src, ClipInfo { audio_tracks: 0, ..out.clone() }) is .Some(_)
+    assert conversion_fault(src, ClipInfo { width: 1920, ..out.clone() }) is .Some(_)
+    // ffmpeg applies a sideways clip's rotation, so its width and height swap.
+    let turned = ClipInfo { sideways: true, ..src.clone() }
+    assert conversion_fault(turned, ClipInfo { width: 2160, height: 3840, ..out.clone() }) == .None
+}
+
+test "camera local time gains its time zone" {
+    assert local_date_with_zone("2026:12:25 14:56:15", "2026:12:25 20:56:15") == .Some("2026:12:25 14:56:15-06:00")
+    assert local_date_with_zone("2026:12:25 20:00:08", "2026:12:26 02:00:08") == .Some("2026:12:25 20:00:08-06:00")
+    assert local_date_with_zone("2028:02:29 23:30:00", "2028:02:29 18:00:00") == .Some("2028:02:29 23:30:00+05:30")
+    assert local_date_with_zone("2026:12:31 19:00:00", "2027:01:01 00:00:01") == .Some("2026:12:31 19:00:00-05:00")
+    assert local_date_with_zone("2026:12:25 14:56:15", "2026:12:20 20:56:15") == .None
+    assert local_date_with_zone("2026:12:25 14:56:15", "2026:12:25 20:50:15") == .None
+    assert local_date_with_zone("", "2026:12:25 20:56:15") == .None
+}
+
+test "long clips are sampled from start to end" {
+    assert sample_windows(12_000) == [Window { start_ms: 0, len_ms: 12_000 }]
+    let w = sample_windows(2_646_544)
+    assert w.len() == 20
+    assert w[0].start_ms == 0
+    assert w[19].start_ms + 3_000 == 2_646_544
+    assert sample_windows(60_000).len() == 5
+}
+
+test "tool output is read exactly" {
+    assert seconds_to_ms("12.6126") == 12612
+    assert seconds_to_ms("7") == 7000
+    assert parse_vmaf("x\n[libvmaf] VMAF score: 97.512345\n") == .Some(975)
+    assert parse_vmaf("no score") == .None
+    assert parse_df("Filesystem 1024-blocks Used Available\n/dev/d 100   40    60 40% /\n") == .Some(61_440)
+}
+
+test "full-range Nikon color keeps its label" {
+    let args = encode_args("in.MOV", "out", nikon(), 58)
+    let joined = std.text.join(args, " ")
+    assert joined.contains("-color_range pc")
+    assert joined.contains("-c:a aac -b:a 256k")
+    let limited = ClipInfo { pix_fmt: "yuv420p10le", pcm_audio: false, ..nikon() }
+    let other = std.text.join(encode_args("in.MOV", "out", limited, 58), " ")
+    assert other.contains("-color_range tv")
+    assert other.contains("-c:a copy")
+}
+
+test "converting leaves the card alone and records a receipt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cardcull-opt-")?
+        defer { let _ = try tmp.close() }
+        let b = bench(tmp.path())?
+        let options = OptimizeOptions { out: .Some(b.out.clone()) }
+        provide { FakeTools(Script {}) } {
+            let r = optimize_card(b.card, options)?
+            assert r.clips.len() == 1
+            assert r.clips[0].status == "converted"
+            assert std.sys.Fs.read(b.clip)?.len() == 10_000
+            let saved = load_receipts(b.out)?
+            assert saved.clips.len() == 1
+            assert saved.clips[0].source == "100NZ5_2/DSC_0001.MOV"
+            assert saved.clips[0].quality == 58
+            assert saved.clips[0].source_sha1 == sha1_file(b.clip)?
+            let made = std.path.join(b.out, saved.clips[0].output)
+            assert saved.clips[0].output_sha1 == sha1_file(made)?
+            assert std.sys.Fs.stat(made)?.modified == std.sys.Fs.stat(b.clip)?.modified
+            // A second run does nothing.
+            assert optimize_card(b.card, options)?.clips[0].status == "already converted"
+        }
+    }
+}
+
+test "a noisy clip is retried at higher quality" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cardcull-opt-")?
+        defer { let _ = try tmp.close() }
+        let b = bench(tmp.path())?
+        provide { FakeTools(Script { first_vmaf: 850 }) } {
+            let r = optimize_card(b.card, OptimizeOptions { out: .Some(b.out.clone()) })?
+            assert r.clips[0].status == "converted"
+            assert load_receipts(b.out)?.clips[0].quality == 65
+            assert load_receipts(b.out)?.clips[0].worst_vmaf_tenths == 950
+        }
+    }
+}
+
+/// Runs one conversion that must not produce a file, and returns how it ended.
+priv fn refused_status(script: Script) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stopped } {
+    let tmp = std.r#test.TempDir.with_prefix("cardcull-opt-")?
+    defer { let _ = try tmp.close() }
+    let b = bench(tmp.path())?
+    provide { FakeTools(script) } {
+        let r = optimize_card(b.card, OptimizeOptions { out: .Some(b.out.clone()) })?
+        assert std.sys.Fs.list(std.path.join(b.out, "100NZ5_2"))?.is_empty()
+        assert load_receipts(b.out)?.clips.is_empty()
+        r.clips[0].status.clone()
+    }
+}
+
+test "a bad result is thrown away and the original kept" {
+    provide { std.sys.Host } {
+        assert refused_status(Script { bytes: 8_001 })? == "kept"
+        assert refused_status(Script { first_vmaf: 700 })? == "kept"
+        assert refused_status(Script { keeps_dates: false })? == "failed"
+        assert refused_status(Script { plays: false })? == "failed"
+    }
+}
+
+test "output can never land on the card" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cardcull-opt-")?
+        defer { let _ = try tmp.close() }
+        let b = bench(tmp.path())?
+        provide { FakeTools(Script {}) } {
+            let bad: Vec<str> = [b.card.clone(), std.path.join(b.card, "DCIM/new/deep"), tmp.path().clone()]
+            for out in bad {
+                assert (try optimize_card(b.card, OptimizeOptions { out: .Some(out.clone()) })) is .Err(_)
+            }
+            assert !std.sys.Fs.exists(std.path.join(b.card, "DCIM/new"))?
+        }
+    }
+    assert is_inside("/a/card/x", "/a/card")
+    assert !is_inside("/a/card-2", "/a/card")
+}
+
+test "a file this tool did not make is never replaced" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cardcull-opt-")?
+        defer { let _ = try tmp.close() }
+        let b = bench(tmp.path())?
+        let mine = std.path.join(b.out, "100NZ5_2/DSC_0001.mp4")
+        std.sys.Fs.make_dir_all(std.path.join(b.out, "100NZ5_2"))?
+        std.sys.Fs.write(mine, [9u8])?
+        provide { FakeTools(Script {}) } {
+            let r = optimize_card(b.card, OptimizeOptions { out: .Some(b.out.clone()) })?
+            assert r.clips[0].status == "failed"
+            assert std.sys.Fs.read(mine)? == [9u8]
+            std.sys.Fs.write(std.path.join(b.out, RECEIPTS_NAME), std.bytes.of_str("not json"))?
+            assert (try optimize_card(b.card, OptimizeOptions { out: .Some(b.out.clone()) })) is .Err(_)
+        }
+    }
+}
+
+test "optimize options are parsed" {
+    let full: Vec<str> = ["--optimize", "--out", "/tmp/o", "--only", "DSC_1", "/card"]
+    let want = OptimizeOptions { out: .Some("/tmp/o"), only: .Some("DSC_1") }
+    assert parse_cli_args(full) == .Optimize { path: .Some("/card"), options: want, json: false }
+    let no_value: Vec<str> = ["--optimize", "--out"]
+    assert parse_cli_args(no_value) is .Error { .. }
+    let swallowed: Vec<str> = ["--optimize", "--out", "--json"]
+    assert parse_cli_args(swallowed) is .Error { .. }
+    let alone: Vec<str> = ["--scan", "--only", "DSC_1"]
+    assert parse_cli_args(alone) is .Error { .. }
+}

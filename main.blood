@@ -10,6 +10,7 @@ pub enum CliAction {
     Restore { stem: str, path: Option<str>, json: bool }
     RestoreAll { path: Option<str>, json: bool }
     Screenshot { out_png: str, path: Option<str> }
+    Optimize { path: Option<str>, options: OptimizeOptions, json: bool }
     Error { message: str }
 }
 
@@ -22,6 +23,7 @@ priv enum CliMode {
     Restore
     RestoreAll
     Screenshot
+    Optimize
 }
 
 priv fn parse_decimal_u64(s: str) -> Option<u64> {
@@ -44,9 +46,23 @@ pub fn parse_cli_args(args: [str]) -> CliAction {
     let json = false
     let filter: FilterMode = .All
     let positionals: Vec<str> = []
+    let optimize = OptimizeOptions {}
+    let optimize_flag = false
+    let awaiting = ""
 
     for arg in args {
-        if arg == "--help" || arg == "-h" {
+        if !awaiting.is_empty() {
+            if arg.starts_with("-") || arg.is_empty() { return .Error { message: "$awaiting needs a value" } }
+            if awaiting == "--out" { optimize.out = .Some(arg.clone()) } else { optimize.only = .Some(arg.clone()) }
+            awaiting = ""
+        } else if arg == "--out" || arg == "--only" {
+            awaiting = arg.clone()
+            optimize_flag = true
+        } else if arg == "--optimize" {
+            if mode_set { return .Error { message: "Conflicting mode flags: cannot combine multiple subcommands" } }
+            mode = .Optimize
+            mode_set = true
+        } else if arg == "--help" || arg == "-h" {
             return .Help
         } else if arg == "--scan" {
             if mode_set { return .Error { message: "Conflicting mode flags: cannot combine multiple subcommands" } }
@@ -85,6 +101,10 @@ pub fn parse_cli_args(args: [str]) -> CliAction {
         }
     }
 
+    if !awaiting.is_empty() { return .Error { message: "$awaiting needs a value" } }
+    if optimize_flag && !(mode is .Optimize) {
+        return .Error { message: "--out and --only are only valid with --optimize" }
+    }
     if !(filter is .All) && !(mode is .Largest) {
         return .Error { message: "--videos and --pairs are only valid with --largest" }
     }
@@ -160,6 +180,13 @@ pub fn parse_cli_args(args: [str]) -> CliAction {
             let path: Option<str> = if positionals.len() == 2 { .Some(positionals[1].clone()) } else { .None }
             .Screenshot { out_png, path }
         }
+        .Optimize => {
+            if positionals.len() > 1 {
+                return .Error { message: "--optimize accepts at most one card path" }
+            }
+            let path: Option<str> = if positionals.len() == 1 { .Some(positionals[0].clone()) } else { .None }
+            .Optimize { path, options: optimize, json }
+        }
     }
 }
 
@@ -188,6 +215,11 @@ priv fn print_usage() needs { std.sys.Stdio } {
               (case-insensitive; refuses to overwrite existing files)
           cardcull --restore-all [--json] [CARD_PATH]
               Atomically restore all rejected shots back to DCIM/ (refuses to overwrite existing files)
+          cardcull --optimize [--only <STEM>] [--json] [CARD_PATH]
+              Preview which oversized videos are worth converting to smaller 10-bit HEVC files
+          cardcull --optimize --out <FOLDER> [--only <STEM>] [--json] [CARD_PATH]
+              Convert them into <FOLDER>, checking quality. Never changes the card.
+              Needs macOS, ffmpeg (with libvmaf) and exiftool
           cardcull --help
               Show this help
 
@@ -274,6 +306,21 @@ pub fn run_restore_all(card_root: str, json: bool) -> u8 needs { std.sys.Fs, std
     if status != 0u8 { status } else { exit_code }
 }
 
+/// Previews or converts oversized videos (`--optimize` mode). Fails if any clip failed.
+pub fn run_optimize(card_root: str, options: OptimizeOptions, json: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let report = optimize_card(card_root, options) catch {
+        Stopped { why } => {
+            std.sys.Stdio.eprintln("cardcull: $why")
+            return 1u8
+        }
+    }
+    let status = write_stdout_exit(if json { encode_pretty_json(report) } else { format_optimize_text(report) })
+    for c in report.clips {
+        if c.status == "failed" { return 1u8 }
+    }
+    status
+}
+
 priv fn resolve_initial_card(arg: Option<str>) -> str needs { std.sys.Fs } {
     if arg is .Some(p) { return p.clone() }
     let cards = discover_cards("/Volumes")
@@ -323,6 +370,10 @@ pub fn main() -> u8 {
             .RestoreAll { path, json } => {
                 let .Some(target) = require_card_target(path, "--restore-all") else { return 2u8 }
                 run_restore_all(target, json)
+            }
+            .Optimize { path, options, json } => {
+                let .Some(target) = require_card_target(path, "--optimize") else { return 2u8 }
+                run_optimize(target, options, json)
             }
             .Screenshot { out_png, path } => {
                 let target = resolve_initial_card(path)

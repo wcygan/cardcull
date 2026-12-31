@@ -1,0 +1,200 @@
+namespace cardcull
+
+/// What `ffprobe` reports about one clip.
+@derive(Eq, Show)
+pub struct ClipInfo {
+    pub codec: str = ""
+    pub pix_fmt: str = ""
+    pub transfer: str = ""
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Frames per 1000 seconds, so 29.97 fps is 29970.
+    pub fps_milli: u64 = 0
+    pub frames: u64 = 0
+    pub duration_ms: u64 = 0
+    pub video_bps: u64 = 0
+    pub audio_tracks: u64 = 0
+    /// Uncompressed audio, which is safe to store as high-bitrate AAC.
+    pub pcm_audio: bool = false
+    /// GoPro GPS and motion samples, which a converted file would lose.
+    pub motion_data: bool = false
+    /// Stored sideways and rotated on playback.
+    pub sideways: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Verdict {
+    Convert
+    Keep { reason: str }
+}
+
+/// Clips under this bitrate are small enough to leave alone.
+pub const MIN_CONVERT_BPS: u64 = 30_000_000
+
+/// Clips spending fewer bits than this per 1000 pixels were already compressed well by the camera.
+pub const MIN_BITS_PER_KILOPIXEL: u64 = 150
+
+priv fn digits(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+/// Reads decimal seconds such as `"12.612600"` as whole milliseconds.
+pub fn seconds_to_ms(s: str) -> u64 {
+    let parts = s.split(".")
+    if parts.is_empty() { return 0 }
+    let whole = digits(parts[0]) * 1000
+    if parts.len() < 2 { return whole }
+    let frac = parts[1].clone()
+    while frac.len() < 3 { frac.push("0") }
+    whole + digits(frac[0..3])
+}
+
+/// Reads a frame rate such as `"30000/1001"` as frames per 1000 seconds.
+pub fn rate_to_milli(s: str) -> u64 {
+    let parts = s.split("/")
+    if parts.len() != 2 { return 0 }
+    let den = digits(parts[1])
+    if den == 0 { return 0 }
+    digits(parts[0]) * 1000 / den
+}
+
+priv fn is_sideways(stream: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(list) = stream.opt_field("side_data_list")? else { return false }
+    let items = list
+    while items.next_elem()? is .Some(item) {
+        if item.opt_i64("rotation")? is .Some(turn) {
+            return turn % 180 != 0
+        }
+    }
+    false
+}
+
+/// Parses `ffprobe -print_format json -show_format -show_streams`. The first real video stream wins.
+pub fn parse_probe(json: str) -> ClipInfo fails { std.json.Bad } {
+    let info = ClipInfo {}
+    let root = std.json.Cursor.new(json)
+    if root.opt_field("format")? is .Some(format) {
+        info.duration_ms = seconds_to_ms(format.str_or("duration", "")?)
+    }
+    let streams = root.field("streams")?
+    while streams.next_elem()? is .Some(s) {
+        let kind = s.str_or("codec_type", "")?
+        if kind == "video" && info.codec.is_empty() {
+            info.codec = s.str_or("codec_name", "")?
+            info.pix_fmt = s.str_or("pix_fmt", "")?
+            info.transfer = s.str_or("color_transfer", "")?
+            info.width = s.u64_or("width", 0)?
+            info.height = s.u64_or("height", 0)?
+            info.fps_milli = rate_to_milli(s.str_or("avg_frame_rate", "")?)
+            info.frames = digits(s.str_or("nb_frames", "")?)
+            info.video_bps = digits(s.str_or("bit_rate", "")?)
+            info.sideways = is_sideways(s)?
+        } else if kind == "audio" {
+            info.audio_tracks += 1
+            if s.str_or("codec_name", "")?.starts_with("pcm_") { info.pcm_audio = true }
+        } else if s.str_or("codec_tag_string", "")? == "gpmd" {
+            info.motion_data = true
+        }
+    }
+    info
+}
+
+/// Encoded bits spent per 1000 pixels. A Nikon Z5 II 4K30 clip is about 600; GoPro 4K120 is about 75.
+pub fn bits_per_kilopixel(c: ClipInfo) -> u64 {
+    let pixels = c.width * c.height * c.fps_milli
+    if pixels == 0 { return 0 }
+    c.video_bps * 1_000_000 / pixels
+}
+
+/// Decides whether converting `c` is worthwhile and safe. Anything unfamiliar is kept as it is.
+pub fn judge(c: ClipInfo) -> Verdict {
+    if c.codec.is_empty() || c.frames == 0 || c.duration_ms == 0 || c.width == 0 {
+        return .Keep { reason: "could not read its video details" }
+    }
+    if c.codec != "hevc" && c.codec != "h264" {
+        return .Keep { reason: "${c.codec} video is not supported" }
+    }
+    if c.motion_data {
+        return .Keep { reason: "its GPS and motion data would be lost" }
+    }
+    if c.video_bps < MIN_CONVERT_BPS {
+        return .Keep { reason: "already small (${c.video_bps / 1_000_000} Mbps)" }
+    }
+    if bits_per_kilopixel(c) < MIN_BITS_PER_KILOPIXEL {
+        return .Keep { reason: "the camera already compressed it well" }
+    }
+    if c.transfer != "bt709" {
+        return .Keep { reason: "HDR, log or unlabelled color is not supported" }
+    }
+    if c.pix_fmt != "yuv420p" && c.pix_fmt != "yuvj420p" && c.pix_fmt != "yuv420p10le" {
+        return .Keep { reason: "${c.pix_fmt} color would lose detail" }
+    }
+    .Convert
+}
+
+/// Explains what is wrong with a converted clip, or `.None` when it matches its source.
+pub fn conversion_fault(src: ClipInfo, out: ClipInfo) -> Option<str> {
+    let (w, h) = if src.sideways { (src.height, src.width) } else { (src.width, src.height) }
+    if out.codec != "hevc" || out.pix_fmt != "yuv420p10le" { return .Some("it is not 10-bit HEVC") }
+    if out.width != w || out.height != h { return .Some("the picture size changed") }
+    if out.frames != src.frames { return .Some("it has ${out.frames} frames instead of ${src.frames}") }
+    if out.audio_tracks != src.audio_tracks { return .Some("an audio track is missing") }
+    if out.transfer != src.transfer { return .Some("the color labels changed") }
+    let drift = if out.duration_ms > src.duration_ms {
+        out.duration_ms - src.duration_ms
+    } else {
+        src.duration_ms - out.duration_ms
+    }
+    if drift > 100 { return .Some("its length changed by $drift ms") }
+    .None
+}
+
+/// One stretch of a clip to compare against the original.
+@derive(Eq, Show, Copy)
+pub struct Window {
+    pub start_ms: u64
+    pub len_ms: u64
+}
+
+/// Picks evenly spread stretches: all of a short clip, else 5 to 20 of three seconds each.
+pub fn sample_windows(duration_ms: u64) -> Vec<Window> {
+    if duration_ms <= 15_000 { return [Window { start_ms: 0, len_ms: duration_ms }] }
+    let count = std.num.clamp(duration_ms / 60_000, 5, 20)
+    let last = duration_ms - 3_000
+    [Window { start_ms: last * i / (count - 1), len_ms: 3_000 } for i in 0..count]
+}
+
+/// Seconds since year 0 for an ExifTool date (`YYYY:MM:DD HH:MM:SS`), ignoring anything after it.
+priv fn exif_seconds(s: str) -> Option<i64> {
+    if s.len() < 19 || s.byte(4) != ':' || s.byte(7) != ':' || s.byte(10) != ' ' { return .None }
+    let year = std.num.parse_i64(s[0..4]) ?? 0
+    let month = std.num.parse_i64(s[5..7]) ?? 0
+    let day = std.num.parse_i64(s[8..10]) ?? 0
+    let hour = std.num.parse_i64(s[11..13]) ?? 0
+    let minute = std.num.parse_i64(s[14..16]) ?? 0
+    let second = std.num.parse_i64(s[17..19]) ?? 0
+    if year < 1970 || month < 1 || month > 12 || day < 1 { return .None }
+    // Days from a March-based year, so leap days fall at the end.
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = (month + 9) % 12
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1
+    .Some(((days * 24 + hour) * 60 + minute) * 60 + second)
+}
+
+priv fn two_digits(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Joins a camera's local time with the UTC time it also recorded, giving a date with its time zone
+/// (`2026:12:25 14:56:15-06:00`). `.None` when either is missing or the gap is no real time zone.
+pub fn local_date_with_zone(local: str, utc: str) -> Option<str> {
+    let .Some(l) = exif_seconds(local) else { return .None }
+    let .Some(u) = exif_seconds(utc) else { return .None }
+    let gap = l - u
+    let size = if gap < 0 { -gap } else { gap }
+    // Clocks written a moment apart can differ by a second or two.
+    let minutes = (size + 30) / 60
+    if minutes > 14 * 60 || minutes % 15 != 0 { return .None }
+    let sign = if gap < 0 { "-" } else { "+" }
+    .Some("${local[0..19]}$sign${two_digits(minutes / 60)}:${two_digits(minutes % 60)}")
+}
