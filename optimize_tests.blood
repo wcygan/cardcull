@@ -17,21 +17,23 @@ priv struct Script {
     pub first_vmaf: u64 = 975
     pub keeps_dates: bool = true
     pub plays: bool = true
+    pub has_vmaf: bool = true
 }
 
 /// Stands in for ffmpeg, ffprobe, exiftool and df, writing real files so the file handling is tested.
 priv layer FakeTools(script: Script): std.sys.Process needs { std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = basename(cmd.program)
         let args = cmd.args
         let last = if args.is_empty() { "" } else { args[args.len() - 1].clone() }
         let made = last.ends_with(".partial")
         let stdout = ""
         let stderr = ""
-        if cmd.program == "ffprobe" {
+        if prog == "ffprobe" {
             stdout = if made { CONVERTED_PROBE } else { NIKON_PROBE }
-        } else if cmd.program == "df" {
+        } else if prog == "df" {
             stdout = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 999 1 9999999 1% /\n"
-        } else if cmd.program == "exiftool" && args.contains("-j") {
+        } else if prog == "exiftool" && args.contains("-j") {
             stdout = if !made {
                 """
                     [{"QuickTime:CreateDate":"2026:12:25 20:56:15","Nikon:CreateDate":"2026:12:25 14:56:15"}]
@@ -46,7 +48,7 @@ priv layer FakeTools(script: Script): std.sys.Process needs { std.sys.Fs } {
                     """
             }
         } else if args.contains("-filters") {
-            stdout = " .. libvmaf           VV->V\n"
+            stdout = if script.has_vmaf { " .. libvmaf           VV->V\n" } else { " .. scale             V->V\n" }
         } else if args.contains("-lavfi") {
             // The second quality writes a marker byte, so this reads which attempt is being scored.
             let path = args[args.len() - 6]
@@ -269,4 +271,208 @@ test "optimize options are parsed" {
     assert parse_cli_args(swallowed) is .Error { .. }
     let alone: Vec<str> = ["--scan", "--only", "DSC_1"]
     assert parse_cli_args(alone) is .Error { .. }
+}
+
+priv fn make_exec_stub(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\n"))?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+}
+
+priv fn append_log_line(log_path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if log_path.is_empty() { return }
+    let buf = std.bytes.Bytes.new()
+    if path_exists(log_path) {
+        let prev = std.sys.Fs.read(log_path)?
+        buf.push_bytes(prev.view_of())
+    }
+    buf.push_str(line)
+    buf.push_byte('\n')
+    std.sys.Fs.write(log_path, std.bytes.Bytes.into_vec(move buf))?
+}
+
+/// Stands in for external tools when testing which `ffmpeg` binary is chosen and invoked.
+priv layer SelectFfmpegTools(good_ffmpeg: str, broken_ffmpeg: str, log_path: str): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = basename(cmd.program)
+        let args = cmd.args
+        let last = if args.is_empty() { "" } else { args[args.len() - 1].clone() }
+        let made = last.ends_with(".partial")
+        let stdout = ""
+        let stderr = ""
+        if args.contains("-filters") {
+            append_log_line(log_path, "filters:${cmd.program}")?
+            if !broken_ffmpeg.is_empty() && cmd.program == broken_ffmpeg {
+                return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "broken ffmpeg\n" }
+            }
+            stdout = if !good_ffmpeg.is_empty() && cmd.program == good_ffmpeg {
+                " .. libvmaf           VV->V\n"
+            } else {
+                " .. scale             V->V\n"
+            }
+        } else if prog == "ffprobe" {
+            stdout = if made { CONVERTED_PROBE } else { NIKON_PROBE }
+        } else if prog == "df" {
+            stdout = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 999 1 9999999 1% /\n"
+        } else if prog == "exiftool" && args.contains("-j") {
+            stdout = if !made {
+                """
+                    [{"QuickTime:CreateDate":"2026:12:25 20:56:15","Nikon:CreateDate":"2026:12:25 14:56:15"}]
+                    """
+            } else {
+                """
+                    [{"QuickTime:CreateDate":"2026:12:25 20:56:15","Keys:CreationDate":"2026:12:25 14:56:15-06:00"}]
+                    """
+            }
+        } else if args.contains("-lavfi") {
+            append_log_line(log_path, "vmaf:${cmd.program}")?
+            stderr = "[Parsed_libvmaf] VMAF score: 97.500000\n"
+        } else if made {
+            if prog == "caffeinate" && args.len() >= 2 {
+                append_log_line(log_path, "encode:${args[1]}")?
+            }
+            std.sys.Fs.write(last, [1u8 for _ in 0..1_000])?
+        } else if args.contains("null") {
+            append_log_line(log_path, "decode:${cmd.program}")?
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout, stderr }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+    }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+test "resolve_ffmpeg_with falls back past PATH ffmpeg lacking libvmaf or broken" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cardcull-ffres-")?
+        defer { let _ = try tmp.close() }
+
+        let nix_dir = std.path.join(tmp.path().clone(), "nix-bin")
+        let brew_dir = std.path.join(tmp.path().clone(), "brew-bin")
+        let empty_dir = std.path.join(tmp.path().clone(), "empty-bin")
+        std.sys.Fs.make_dir_all(nix_dir)?
+        std.sys.Fs.make_dir_all(brew_dir)?
+        std.sys.Fs.make_dir_all(empty_dir)?
+
+        let nix_ff = std.path.join(nix_dir, "ffmpeg")
+        let brew_ff = std.path.join(brew_dir, "ffmpeg")
+        make_exec_stub(nix_ff)?
+        make_exec_stub(brew_ff)?
+
+        let fallbacks: Vec<str> = [brew_ff.clone(), std.path.join(empty_dir, "ffmpeg")]
+
+        provide { std.sys.Env.Test } {
+            // 1. PATH has Nix ffmpeg without libvmaf; fallback Homebrew ffmpeg has libvmaf
+            std.sys.Env.Test.set("PATH", nix_dir)
+            provide { SelectFfmpegTools(brew_ff.clone(), "", "") } {
+                assert resolve_ffmpeg_with(fallbacks.view_of())? == brew_ff
+            }
+
+            // 2. PATH has a broken ffmpeg (exits non-zero); fallback Homebrew ffmpeg has libvmaf
+            provide { SelectFfmpegTools(brew_ff.clone(), nix_ff.clone(), "") } {
+                assert resolve_ffmpeg_with(fallbacks.view_of())? == brew_ff
+            }
+
+            // 3. PATH has no ffmpeg at all; fallback Homebrew ffmpeg is still found
+            std.sys.Env.Test.set("PATH", empty_dir)
+            provide { SelectFfmpegTools(brew_ff.clone(), "", "") } {
+                assert resolve_ffmpeg_with(fallbacks.view_of())? == brew_ff
+            }
+
+            // 4. Neither PATH nor fallbacks have ffmpeg -> clear missing error
+            let no_fb: Vec<str> = [std.path.join(empty_dir, "ffmpeg")]
+            provide { SelectFfmpegTools("", "", "") } {
+                let err = try resolve_ffmpeg_with(no_fb.view_of())
+                assert err == .Err(Stopped { why: "ffmpeg is needed but not installed" })
+            }
+
+            // 5. Found ffmpeg binaries all lack libvmaf -> clear libvmaf error
+            std.sys.Env.Test.set("PATH", nix_dir)
+            provide { SelectFfmpegTools("", "", "") } {
+                let err = try resolve_ffmpeg_with(fallbacks.view_of())
+                assert err == .Err(Stopped { why: "this ffmpeg cannot measure quality. Install one built with libvmaf" })
+            }
+        }
+    }
+}
+
+test "optimize_card uses the resolved libvmaf ffmpeg for encode, VMAF, and decode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cardcull-ffuse-")?
+        defer { let _ = try tmp.close() }
+        let b = bench(tmp.path().clone())?
+
+        let nix_dir = std.path.join(tmp.path().clone(), "nix-bin")
+        let brew_dir = std.path.join(tmp.path().clone(), "brew-bin")
+        std.sys.Fs.make_dir_all(nix_dir)?
+        std.sys.Fs.make_dir_all(brew_dir)?
+
+        let nix_ff = std.path.join(nix_dir, "ffmpeg")
+        let brew_ff = std.path.join(brew_dir, "ffmpeg")
+        make_exec_stub(nix_ff)?
+        make_exec_stub(brew_ff)?
+        make_exec_stub(std.path.join(nix_dir, "ffprobe"))?
+        make_exec_stub(std.path.join(nix_dir, "exiftool"))?
+        make_exec_stub(std.path.join(nix_dir, "caffeinate"))?
+
+        let log_path = std.path.join(tmp.path().clone(), "calls.log")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$nix_dir:$brew_dir")
+            provide { SelectFfmpegTools(brew_ff.clone(), "", log_path.clone()) } {
+                let r = optimize_card(b.card, OptimizeOptions { out: .Some(b.out.clone()) })?
+                assert r.clips.len() == 1
+                assert r.clips[0].status == "converted"
+            }
+        }
+
+        let lines = std.sys.Fs.read_text(log_path)?.lines()
+        assert lines.contains("filters:$nix_ff")
+        assert lines.contains("filters:$brew_ff")
+        assert lines.contains("encode:$brew_ff")
+        assert lines.contains("vmaf:$brew_ff")
+        assert lines.contains("decode:$brew_ff")
+        assert !lines.contains("encode:$nix_ff")
+        assert !lines.contains("vmaf:$nix_ff")
+        assert !lines.contains("decode:$nix_ff")
+    }
+}
+
+test "optimize_card preview mode validates tools including libvmaf" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cardcull-prev-")?
+        defer { let _ = try tmp.close() }
+        let b = bench(tmp.path().clone())?
+
+        provide { FakeTools(Script { has_vmaf: false }) } {
+            let err = try optimize_card(b.card, OptimizeOptions {})
+            assert err == .Err(Stopped { why: "this ffmpeg cannot measure quality. Install one built with libvmaf" })
+        }
+
+        provide { FakeTools(Script { has_vmaf: true }) } {
+            let r = optimize_card(b.card, OptimizeOptions {})?
+            assert r.clips.len() == 1
+            assert r.clips[0].status == "convert"
+        }
+
+        // Missing non-ffmpeg tools also fail immediately with clear messages
+        let partial_bin = std.path.join(tmp.path().clone(), "partial-bin")
+        std.sys.Fs.make_dir_all(partial_bin)?
+        let ff = std.path.join(partial_bin, "ffmpeg")
+        make_exec_stub(ff)?
+        let no_dirs: Vec<str> = []
+        let fb_ff: Vec<str> = [ff.clone()]
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", partial_bin)
+            provide { FakeTools(Script { has_vmaf: true }) } {
+                let err = try check_tools_with(fb_ff.view_of(), no_dirs.view_of())
+                assert err == .Err(Stopped { why: "ffprobe is needed but not installed" })
+            }
+        }
+    }
 }

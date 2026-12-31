@@ -142,8 +142,23 @@ priv fn io_failed(what: str, e: std.sys.IoError) -> Stopped {
     Stopped { why: "$what: ${e.path}" }
 }
 
-priv fn probe(path: str) -> ClipInfo needs { std.sys.Process } fails { Stopped } {
-    let out = tool("ffprobe", ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path.clone()])?
+/// Known Homebrew/system fallback directories searched when a tool is missing or unusable on `PATH`.
+pub const FALLBACK_BIN_DIRS: [str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"]
+
+/// Known Homebrew/system fallback locations for `ffmpeg` when the one on `PATH` lacks `libvmaf`.
+pub const FFMPEG_FALLBACKS: [str; 2] = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+
+/// Resolved external executables used for video conversion and verification.
+@derive(Eq, Show)
+pub struct Tools {
+    pub ffmpeg: str
+    pub ffprobe: str
+    pub exiftool: str
+    pub caffeinate: str
+}
+
+priv fn probe(tools: Tools, path: str) -> ClipInfo needs { std.sys.Process } fails { Stopped } {
+    let out = tool(tools.ffprobe, ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path.clone()])?
     parse_probe(out.stdout) catch { _ => fail Stopped { why: "could not read its video details" } }
 }
 
@@ -165,11 +180,11 @@ pub fn sha1_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError 
 }
 
 /// The lowest VMAF across sampled stretches, in tenths.
-priv fn worst_vmaf(src: str, out: str, info: ClipInfo) -> u64 needs { std.sys.Process } fails { Stopped } {
+priv fn worst_vmaf(tools: Tools, src: str, out: str, info: ClipInfo) -> u64 needs { std.sys.Process } fails { Stopped } {
     let tall = std.num.min(info.width, info.height) >= 1440
     let worst: u64 = 1000
     for w in sample_windows(info.duration_ms) {
-        let log = tool("ffmpeg", vmaf_args(src, out, w, tall))?
+        let log = tool(tools.ffmpeg, vmaf_args(src, out, w, tall))?
         let .Some(score) = parse_vmaf(log.stderr) else {
             fail Stopped { why: "could not measure its quality" }
         }
@@ -184,12 +199,12 @@ priv struct Dates {
     pub zoned: str
 }
 
-priv fn read_dates(path: str) -> Dates needs { std.sys.Process } fails { Stopped } {
+priv fn read_dates(tools: Tools, path: str) -> Dates needs { std.sys.Process } fails { Stopped } {
     let args: Vec<str> = [
         "-j", "-G1", "-api", "LargeFileSupport=1", "-QuickTime:CreateDate",
         "-Nikon:CreateDate", "-Keys:CreationDate", path.clone(),
     ]
-    let text = tool("exiftool", move args)?.stdout
+    let text = tool(tools.exiftool, move args)?.stdout
     try {
         let tags = std.json.Cursor.new(text).index(0)?
         let utc = tags.str_or("QuickTime:CreateDate", "")?
@@ -206,8 +221,8 @@ priv fn read_dates(path: str) -> Dates needs { std.sys.Process } fails { Stopped
 }
 
 /// Copies dates, camera and lens details, then reads the dates back.
-priv fn copy_details(src: str, dst: str) needs { std.sys.Process } fails { Stopped } {
-    let dates = read_dates(src)?
+priv fn copy_details(tools: Tools, src: str, dst: str) needs { std.sys.Process } fails { Stopped } {
+    let dates = read_dates(tools, src)?
     let args: Vec<str> = [
         "-q", "-overwrite_original", "-api", "LargeFileSupport=1", "-TagsFromFile", src.clone(),
         "-QuickTime:CreateDate", "-QuickTime:ModifyDate", "-QuickTime:TrackCreateDate",
@@ -218,8 +233,8 @@ priv fn copy_details(src: str, dst: str) needs { std.sys.Process } fails { Stopp
     ]
     if !dates.zoned.is_empty() { args.push("-Keys:CreationDate=${dates.zoned}") }
     args.push(dst.clone())
-    let _ = tool("exiftool", move args)?
-    if read_dates(dst)? != dates { fail Stopped { why: "its dates did not copy correctly" } }
+    let _ = tool(tools.exiftool, move args)?
+    if read_dates(tools, dst)? != dates { fail Stopped { why: "its dates did not copy correctly" } }
 }
 
 priv fn receipts_path(out: str) -> str {
@@ -289,11 +304,11 @@ priv fn percent_saved(before: u64, after: u64) -> u64 {
     100 - after * 100 / before
 }
 
-priv fn encode_clip(src: str, dst: str, info: ClipInfo, quality: u64) needs { std.sys.Process } fails { Stopped } {
+priv fn encode_clip(tools: Tools, src: str, dst: str, info: ClipInfo, quality: u64) needs { std.sys.Process } fails { Stopped } {
     // `caffeinate` keeps the Mac awake until ffmpeg finishes.
-    let args: Vec<str> = ["-i", "ffmpeg"]
+    let args: Vec<str> = ["-i", tools.ffmpeg.clone()]
     for a in encode_args(src, dst, info, quality) { args.push(a.clone()) }
-    let _ = tool("caffeinate", move args, true) catch {
+    let _ = tool(tools.caffeinate, move args, true) catch {
         _ => fail Stopped { why: "ffmpeg could not convert it. The clip may be damaged" }
     }
 }
@@ -306,18 +321,18 @@ priv struct Converted {
 }
 
 /// Converts into `partial` at the first quality that passes. `.Err` explains why to keep the original.
-priv fn convert_partial(src: str, partial: str, info: ClipInfo, source_bytes: u64) -> Result<Converted, str> needs { std.sys.Fs, std.sys.Process } fails { Stopped } {
+priv fn convert_partial(tools: Tools, src: str, partial: str, info: ClipInfo, source_bytes: u64) -> Result<Converted, str> needs { std.sys.Fs, std.sys.Process } fails { Stopped } {
     let best: u64 = 0
     for quality in QUALITY_STEPS {
-        encode_clip(src, partial, info, quality)?
+        encode_clip(tools, src, partial, info, quality)?
         let bytes = (std.sys.Fs.stat(partial) catch { e => fail io_failed("the converted clip is missing", e) }).len
         if !saves_enough(source_bytes, bytes) {
             return .Err("converting saves only ${percent_saved(source_bytes, bytes)}%")
         }
-        if conversion_fault(info, probe(partial)?) is .Some(fault) {
+        if conversion_fault(info, probe(tools, partial)?) is .Some(fault) {
             fail Stopped { why: "the converted clip was wrong: $fault" }
         }
-        let vmaf = worst_vmaf(src, partial, info)?
+        let vmaf = worst_vmaf(tools, src, partial, info)?
         if vmaf >= MIN_VMAF_TENTHS { return .Ok(Converted { bytes, vmaf, quality }) }
         best = std.num.max(best, vmaf)
     }
@@ -325,7 +340,7 @@ priv fn convert_partial(src: str, partial: str, info: ClipInfo, source_bytes: u6
 }
 
 /// Converts one clip completely, or leaves nothing behind but its untouched source.
-priv fn convert_clip(out: str, shot: Shot, info: ClipInfo) -> ClipReport needs { std.sys.Fs, std.sys.Process } fails { Stopped } {
+priv fn convert_clip(tools: Tools, out: str, shot: Shot, info: ClipInfo) -> ClipReport needs { std.sys.Fs, std.sys.Process } fails { Stopped } {
     let src = shot.preview_path
     let name = std.path.join(shot.folder, basename(src))
     let before = std.sys.Fs.stat(src) catch { e => fail io_failed("could not read the clip", e) }
@@ -341,15 +356,15 @@ priv fn convert_clip(out: str, shot: Shot, info: ClipInfo) -> ClipReport needs {
     }
     defer { let _ = try std.sys.Fs.remove(partial) }
 
-    let made = match convert_partial(src, partial, info, before.len)? {
+    let made = match convert_partial(tools, src, partial, info, before.len)? {
         .Ok(c) => c
         .Err(reason) => {
             return ClipReport { clip: name, status: "kept", detail: reason, source_bytes: before.len, output_bytes: 0 }
         }
     }
-    copy_details(src, partial)?
+    copy_details(tools, src, partial)?
     // Decode every frame: a damaged file would only show up on playback, after the card is wiped.
-    let decoded = tool("ffmpeg", ["-v", "error", "-nostdin", "-xerror", "-i", partial.clone(), "-f", "null", "-"])?
+    let decoded = tool(tools.ffmpeg, ["-v", "error", "-nostdin", "-xerror", "-i", partial.clone(), "-f", "null", "-"])?
     if !decoded.stderr.trim().is_empty() { fail Stopped { why: "the converted clip does not play cleanly" } }
 
     let source_sha1 = sha1_file(src) catch { e => fail io_failed("could not hash the clip", e) }
@@ -386,14 +401,89 @@ priv fn convert_clip(out: str, shot: Shot, info: ClipInfo) -> ClipReport needs {
     }
 }
 
-priv fn check_tools() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stopped } {
-    let needed: Vec<str> = ["ffmpeg", "ffprobe", "exiftool", "caffeinate"]
-    for name in needed {
-        if std.sys.which(name, .BinaryOnly) is .None { fail Stopped { why: "$name is needed but not installed" } }
+priv fn push_unique(mut items: Vec<str>, cand: str) {
+    let norm = std.path.normalize(cand)
+    if !items.contains(norm) {
+        items.push(norm)
     }
-    if !tool("ffmpeg", ["-hide_banner", "-filters"])?.stdout.contains(" libvmaf ") {
+}
+
+/// Returns deduplicated executable `ffmpeg` candidates: every match on `PATH` in order,
+/// followed by `fallbacks` (such as Homebrew paths).
+pub fn ffmpeg_candidates(fallbacks: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let found: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(path_raw) {
+        for dir in std.path.split_paths(path_raw) {
+            if dir.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), dir) { continue }
+            let cand = std.path.join(dir, "ffmpeg")
+            if std.sys.which(cand, .BinaryOnly) is .Some(exe) {
+                push_unique(mut found, exe)
+            }
+        }
+    }
+    for fb in fallbacks {
+        if std.sys.which(fb, .BinaryOnly) is .Some(exe) {
+            push_unique(mut found, exe)
+        }
+    }
+    found
+}
+
+/// Finds the first usable `ffmpeg` binary built with `libvmaf`, probing `PATH` first
+/// and then `fallbacks` (e.g. `/opt/homebrew/bin/ffmpeg`, `/usr/local/bin/ffmpeg`).
+pub fn resolve_ffmpeg_with(fallbacks: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stopped } {
+    let candidates = ffmpeg_candidates(fallbacks)
+    if candidates.is_empty() {
+        fail Stopped { why: "ffmpeg is needed but not installed" }
+    }
+    let saw_runnable = false
+    let last_err = ""
+    for cand in candidates {
+        let res = try tool(cand, ["-hide_banner", "-filters"])
+        match res {
+            .Ok(out) => {
+                saw_runnable = true
+                if out.stdout.contains(" libvmaf ") {
+                    return cand.clone()
+                }
+            }
+            .Err(Stopped { why }) => {
+                last_err = why
+            }
+        }
+    }
+    if saw_runnable || last_err.is_empty() {
         fail Stopped { why: "this ffmpeg cannot measure quality. Install one built with libvmaf" }
     }
+    fail Stopped { why: last_err }
+}
+
+priv fn resolve_tool(name: str, fallback_dirs: [str]) -> str needs { std.sys.Env, std.sys.Fs } fails { Stopped } {
+    if std.sys.which(name, .BinaryOnly) is .Some(exe) {
+        return exe
+    }
+    for dir in fallback_dirs {
+        let cand = std.path.join(dir, name)
+        if std.sys.which(cand, .BinaryOnly) is .Some(exe) {
+            return exe
+        }
+    }
+    fail Stopped { why: "$name is needed but not installed" }
+}
+
+priv fn check_tools_with(ffmpeg_fallbacks: [str], tool_fallback_dirs: [str]) -> Tools needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stopped } {
+    if ffmpeg_candidates(ffmpeg_fallbacks).is_empty() {
+        fail Stopped { why: "ffmpeg is needed but not installed" }
+    }
+    let ffprobe = resolve_tool("ffprobe", tool_fallback_dirs)?
+    let exiftool = resolve_tool("exiftool", tool_fallback_dirs)?
+    let caffeinate = resolve_tool("caffeinate", tool_fallback_dirs)?
+    let ffmpeg = resolve_ffmpeg_with(ffmpeg_fallbacks)?
+    Tools { ffmpeg, ffprobe, exiftool, caffeinate }
+}
+
+priv fn check_tools() -> Tools needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stopped } {
+    check_tools_with(FFMPEG_FALLBACKS, FALLBACK_BIN_DIRS)?
 }
 
 priv fn matches_name(shot: Shot, only: Option<str>) -> bool {
@@ -412,8 +502,8 @@ pub fn optimize_card(card: str, options: OptimizeOptions) -> OptimizeReport need
         if is_inside(real_out, real_card) || is_inside(real_card, real_out) {
             fail Stopped { why: "choose an output folder outside $card" }
         }
-        check_tools()?
     }
+    let tools = check_tools()?
     let done = if out.is_empty() { Receipts { version: 1, clips: [] } } else { load_receipts(out)? }
     let inv = scan_card(card)
     let clips: Vec<ClipReport> = []
@@ -425,7 +515,7 @@ pub fn optimize_card(card: str, options: OptimizeOptions) -> OptimizeReport need
         let report = try {
             // Two clips can share a name, such as DSC_0001.MOV and DSC_0001.MP4.
             if shot.files.len() != 1 { fail Stopped { why: "two clips share this name" } }
-            let info = probe(shot.preview_path)?
+            let info = probe(tools, shot.preview_path)?
             match judge(info) {
                 .Keep { reason } => ClipReport { status: "kept", detail: reason, ..blank.clone() }
                 .Convert => {
@@ -437,7 +527,7 @@ pub fn optimize_card(card: str, options: OptimizeOptions) -> OptimizeReport need
                         ClipReport { status: "already converted", output_bytes: bytes, ..blank.clone() }
                     } else {
                         std.sys.Stdio.eprintln("Converting ${blank.clip} (${format_bytes(shot.total_bytes)})")
-                        convert_clip(out, shot, info)?
+                        convert_clip(tools, out, shot, info)?
                     }
                 }
             }
