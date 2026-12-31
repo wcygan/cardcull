@@ -409,7 +409,7 @@ priv fn basename(path: str) -> str {
 }
 
 /// Atomically moves every file belonging to `shot` (e.g. `.JPG` + `.NEF`) to `<card_root>/_Rejected/<folder>/`.
-/// Never deletes files and never copies data to the Mac SSD.
+/// Never deletes files, never copies data to the Mac SSD, and refuses to overwrite existing files.
 pub fn reject_shot(card_root: str, shot_index: u64, shot: Shot) -> RejectRecord needs { std.sys.Fs } fails { std.sys.IoError } {
     let rej_root = std.path.join(card_root, "_Rejected")
     let dest_dir = if shot.folder.is_empty() {
@@ -417,18 +417,40 @@ pub fn reject_shot(card_root: str, shot_index: u64, shot: Shot) -> RejectRecord 
     } else {
         std.path.join(rej_root, shot.folder)
     }
+
+    // Refuse to overwrite if ANY destination file in the shot already exists (keeps pairs atomic).
+    for src in shot.files {
+        let dst = std.path.join(dest_dir, basename(src))
+        if path_exists(dst) {
+            fail std.sys.IoError { kind: .Exists, path: dst }
+        }
+    }
+
     std.sys.Fs.make_dir_all(dest_dir)?
 
     let moved: Vec<MovedFile> = []
     for src in shot.files {
         let leaf = basename(src)
         let dst = std.path.join(dest_dir, leaf)
+        if path_exists(dst) {
+            while !moved.is_empty() {
+                let prev = try { moved.pop()? } catch { NotFound => break }
+                match try std.sys.Fs.rename(prev.rejected_path, prev.original_path) {
+                    .Ok(()) => {}
+                    .Err(_e) => {}
+                }
+            }
+            fail std.sys.IoError { kind: .Exists, path: dst }
+        }
         let res = try std.sys.Fs.rename(src, dst)
         if res is .Err(err) {
             // Roll back any paired file already moved so pairs stay atomic
             while !moved.is_empty() {
                 let prev = try { moved.pop()? } catch { NotFound => break }
-                let _ = try std.sys.Fs.rename(prev.rejected_path, prev.original_path)
+                match try std.sys.Fs.rename(prev.rejected_path, prev.original_path) {
+                    .Ok(()) => {}
+                    .Err(_e) => {}
+                }
             }
             fail err
         }
@@ -446,9 +468,43 @@ pub fn reject_shot(card_root: str, shot_index: u64, shot: Shot) -> RejectRecord 
 }
 
 /// Restores every file in `record` from `_Rejected/` back to its original path on the card.
+/// Refuses to overwrite existing destination files and rolls back partial moves on error.
 pub fn undo_reject(record: RejectRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Refuse to overwrite if ANY destination file already exists (keeps pairs atomic).
     for item in record.moved {
-        std.sys.Fs.rename(item.rejected_path, item.original_path)?
+        if path_exists(item.original_path) {
+            fail std.sys.IoError { kind: .Exists, path: item.original_path.clone() }
+        }
+    }
+
+    let restored: Vec<MovedFile> = []
+    for item in record.moved {
+        if path_exists(item.original_path) {
+            while !restored.is_empty() {
+                let prev = try { restored.pop()? } catch { NotFound => break }
+                match try std.sys.Fs.rename(prev.original_path, prev.rejected_path) {
+                    .Ok(()) => {}
+                    .Err(_e) => {}
+                }
+            }
+            fail std.sys.IoError { kind: .Exists, path: item.original_path.clone() }
+        }
+        let res = try std.sys.Fs.rename(item.rejected_path, item.original_path)
+        if res is .Err(err) {
+            // Roll back any paired file already restored so pairs stay atomic
+            while !restored.is_empty() {
+                let prev = try { restored.pop()? } catch { NotFound => break }
+                match try std.sys.Fs.rename(prev.original_path, prev.rejected_path) {
+                    .Ok(()) => {}
+                    .Err(_e) => {}
+                }
+            }
+            fail err
+        }
+        restored.push(MovedFile {
+            original_path: item.original_path.clone(),
+            rejected_path: item.rejected_path.clone(),
+        })
     }
 }
 

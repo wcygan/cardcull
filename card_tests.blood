@@ -507,3 +507,98 @@ test "Nikon Z5 II SubIFD layout and MakerNote PreviewIFD select largest valid JP
         assert mn_jpg_file.len() == full.len()
     }
 }
+
+test "reject_shot refuses to overwrite existing rejected files and keeps pairs atomic" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cardcull-rej-guard-")?
+        defer { let _ = try tmp.close() }
+
+        let root = tmp.path().clone()
+        let dcim = std.path.join(root, "DCIM/100NZ5_2")
+        let rej_dir = std.path.join(root, "_Rejected/100NZ5_2")
+        std.sys.Fs.make_dir_all(dcim)?
+        std.sys.Fs.make_dir_all(rej_dir)?
+
+        let dcim_jpg = std.path.join(dcim, "DSC_0001.JPG")
+        let dcim_nef = std.path.join(dcim, "DSC_0001.NEF")
+        let rej_jpg = std.path.join(rej_dir, "DSC_0001.JPG")
+        let rej_nef = std.path.join(rej_dir, "DSC_0001.NEF")
+
+        std.sys.write_text(dcim_jpg, "live-jpg")?
+        std.sys.write_text(dcim_nef, "live-nef")?
+        // Pre-existing collision on the second file of the pair in _Rejected/
+        std.sys.write_text(rej_nef, "older-rejected-nef")?
+
+        let shot = Shot {
+            folder: "100NZ5_2",
+            stem: "DSC_0001",
+            kind: .PhotoPair,
+            preview_path: dcim_jpg.clone(),
+            files: [dcim_jpg.clone(), dcim_nef.clone()],
+            total_bytes: 16,
+            capture_secs: 0,
+            capture_label: "",
+            orientation: 1u16,
+        }
+
+        let res = try reject_shot(root, 0, shot)
+        assert res is .Err(std.sys.IoError { kind: .Exists, .. })
+
+        // Both live files remain untouched in DCIM/ and the older rejected file is preserved
+        assert std.sys.Fs.read_text(dcim_jpg)? == "live-jpg"
+        assert std.sys.Fs.read_text(dcim_nef)? == "live-nef"
+        assert !(std.sys.Fs.exists(rej_jpg)?)
+        assert std.sys.Fs.read_text(rej_nef)? == "older-rejected-nef"
+    }
+}
+
+test "undo_reject refuses to overwrite existing DCIM files and rolls back partial pair restore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cardcull-undo-guard-")?
+        defer { let _ = try tmp.close() }
+
+        let root = tmp.path().clone()
+        let dcim = std.path.join(root, "DCIM/100NZ5_2")
+        std.sys.Fs.make_dir_all(dcim)?
+
+        let dcim_jpg = std.path.join(dcim, "DSC_0001.JPG")
+        let dcim_nef = std.path.join(dcim, "DSC_0001.NEF")
+        std.sys.write_text(dcim_jpg, "orig-jpg")?
+        std.sys.write_text(dcim_nef, "orig-nef")?
+
+        let shot = Shot {
+            folder: "100NZ5_2",
+            stem: "DSC_0001",
+            kind: .PhotoPair,
+            preview_path: dcim_jpg.clone(),
+            files: [dcim_jpg.clone(), dcim_nef.clone()],
+            total_bytes: 16,
+            capture_secs: 0,
+            capture_label: "",
+            orientation: 1u16,
+        }
+
+        let rec = reject_shot(root, 0, shot)?
+        let rej_jpg = std.path.join(root, "_Rejected/100NZ5_2/DSC_0001.JPG")
+        let rej_nef = std.path.join(root, "_Rejected/100NZ5_2/DSC_0001.NEF")
+
+        // 1. Destination collision on the second file of the pair blocks undo cleanly
+        std.sys.write_text(dcim_nef, "new-dcim-nef")?
+        let conflict = try undo_reject(rec)
+        assert conflict is .Err(std.sys.IoError { kind: .Exists, .. })
+        assert !(std.sys.Fs.exists(dcim_jpg)?)
+        assert std.sys.Fs.read_text(dcim_nef)? == "new-dcim-nef"
+        assert std.sys.Fs.read_text(rej_jpg)? == "orig-jpg"
+        assert std.sys.Fs.read_text(rej_nef)? == "orig-nef"
+
+        // 2. Pair rollback: remove collision, then delete the second rejected file so the
+        //    first rename succeeds and the second fails -> first file must roll back to _Rejected/
+        std.sys.Fs.remove(dcim_nef)?
+        std.sys.Fs.remove(rej_nef)?
+        let partial_fail = try undo_reject(rec)
+        assert partial_fail is .Err(std.sys.IoError { kind: .NotFound, .. })
+        assert !(std.sys.Fs.exists(dcim_jpg)?)
+        assert !(std.sys.Fs.exists(dcim_nef)?)
+        assert std.sys.Fs.read_text(rej_jpg)? == "orig-jpg"
+    }
+}

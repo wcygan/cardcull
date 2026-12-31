@@ -229,6 +229,9 @@ priv fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) nee
                             s.needs_reload = true
                             advance_cursor(mut s)
                         } catch {
+                            std.sys.IoError { kind: .Exists, .. } => {
+                                s.status_line = "Cannot move $name: destination already exists in _Rejected/."
+                            }
                             std.sys.IoError { .. } => {
                                 s.status_line = "Failed to move $name to _Rejected/ (check card write permissions)."
                             }
@@ -263,7 +266,12 @@ priv fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) nee
                     s.loaded_shot_idx = .None
                     s.needs_reload = true
                 } catch {
+                    std.sys.IoError { kind: .Exists, .. } => {
+                        s.undo_stack.push(move rec)
+                        s.status_line = "Cannot restore shot: destination file already exists."
+                    }
                     std.sys.IoError { .. } => {
+                        s.undo_stack.push(move rec)
                         s.status_line = "Failed to restore shot from _Rejected/."
                     }
                 }
