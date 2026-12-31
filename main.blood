@@ -9,6 +9,7 @@ pub enum CliAction {
     Rejected { path: Option<str>, json: bool }
     Restore { stem: str, path: Option<str>, json: bool }
     RestoreAll { path: Option<str>, json: bool }
+    Screenshot { out_png: str, path: Option<str> }
     Error { message: str }
 }
 
@@ -20,6 +21,7 @@ priv enum CliMode {
     Rejected
     Restore
     RestoreAll
+    Screenshot
 }
 
 priv fn parse_decimal_u64(s: str) -> Option<u64> {
@@ -65,6 +67,10 @@ pub fn parse_cli_args(args: [str]) -> CliAction {
         } else if arg == "--restore-all" {
             if mode_set { return .Error { message: "Conflicting mode flags: cannot combine multiple subcommands" } }
             mode = .RestoreAll
+            mode_set = true
+        } else if arg == "--screenshot" {
+            if mode_set { return .Error { message: "Conflicting mode flags: cannot combine multiple subcommands" } }
+            mode = .Screenshot
             mode_set = true
         } else if arg == "--json" {
             json = true
@@ -142,6 +148,17 @@ pub fn parse_cli_args(args: [str]) -> CliAction {
             }
             let path: Option<str> = if positionals.len() == 1 { .Some(positionals[0].clone()) } else { .None }
             .RestoreAll { path, json }
+        }
+        .Screenshot => {
+            if json {
+                return .Error { message: "--json is not valid with --screenshot" }
+            }
+            if positionals.is_empty() || positionals.len() > 2 {
+                return .Error { message: "--screenshot requires <OUT.PNG> and optional [CARD_PATH]" }
+            }
+            let out_png = positionals[0].clone()
+            let path: Option<str> = if positionals.len() == 2 { .Some(positionals[1].clone()) } else { .None }
+            .Screenshot { out_png, path }
         }
     }
 }
@@ -306,6 +323,12 @@ pub fn main() -> u8 {
             .RestoreAll { path, json } => {
                 let .Some(target) = require_card_target(path, "--restore-all") else { return 2u8 }
                 run_restore_all(target, json)
+            }
+            .Screenshot { out_png, path } => {
+                let target = resolve_initial_card(path)
+                provide { ui.WindowHost } {
+                    render_headless_screenshot(target, out_png)
+                }
             }
             .Gui { path } => {
                 let target = resolve_initial_card(path)

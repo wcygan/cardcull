@@ -582,3 +582,36 @@ pub fn run_gui(card_root: str) -> u8 needs { ui.WindowHost, std.sys.Fs, ui.deskt
     }
     0u8
 }
+
+impl ui.App<Msg> for AppState {
+    fn draw(s: AppState, mut v: ui.View<Msg>) {
+        draw_view(s, mut v)
+    }
+    fn on(mut _s: AppState, _msg: Msg, mut _cmds: ui.Cmds<Msg>) {}
+}
+
+/// Renders one offscreen headless Retina frame of the darkroom GUI and writes a PNG to `out_png`.
+pub fn render_headless_screenshot(card_root: str, out_png: str) -> u8 needs { ui.WindowHost, std.sys.Fs } {
+    let inv = if card_root.is_empty() {
+        CardInventory { card_root: "(no card selected)", shots: [], stats: CardStats {} }
+    } else {
+        scan_card(card_root)
+    }
+    let state = new_app_state(move inv)
+    let sh = ui.Window.open(
+        1280.0,
+        820.0,
+        "cardcull",
+        .Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+    )
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+
+    sync_preview_texture(mut sh, mut state)
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+    let kind = w.step_host(state, mut sh)
+    sh.encode(w, kind)
+    let _ = sh.present_offscreen(mut w, kind, true)
+    if sh.screenshot(out_png) { 0u8 } else { 1u8 }
+}

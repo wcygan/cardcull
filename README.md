@@ -1,8 +1,18 @@
-# cardcull
+<p align="center">
+  <img src="assets/logo.png" alt="cardcull logo" width="140" />
+</p>
 
-A fast, zero-copy, catalog-free SD card photo & video culler written in [Blood](https://github.com/anomalyco/blood).
+<h1 align="center">cardcull</h1>
 
-Built for culling Nikon (and other camera) SD cards **directly in place** before importing into Immich or any photo library:
+<p align="center">
+  A fast, zero-copy, catalog-free SD card photo &amp; video culler written in <a href="https://github.com/anomalyco/blood">Blood</a>.
+</p>
+
+<p align="center">
+  <img src="assets/screenshot.png" alt="cardcull native darkroom GUI" width="100%" />
+</p>
+
+Built for culling Nikon (and other camera) SD cards **directly in place** before importing into Immich or any photo library — a free, local-only alternative to the pre-import culling step of FastRawViewer or Photo Mechanic:
 
 - **Zero-copy culling:** Rejecting a shot moves its files via instant filesystem `rename()` to `<card>/_Rejected/<folder>/` (outside `DCIM/`). Works instantaneously even on 50 GB `.MOV` video clips, uses zero Mac SSD space, and never deletes a single byte.
 - **Atomic RAW+JPEG pair handling:** Groups `.JPG` + `.NEF` / `.NRW` / `.DNG` / `.CR2` / `.CR3` / `.ARW` / `.RAF` pairs into one logical shot. Press `X` to reject both files together, or `U` / `--restore` to move both back atomically.
@@ -72,6 +82,7 @@ cardcull --help
 | `cardcull --rejected [--json] [CARD_PATH]` | List `<card>/_Rejected/` grouped by `(folder, stem)` with shot/file counts and bytes saved |
 | `cardcull --restore <STEM> [--json] [CARD_PATH]` | Atomically restore matching `<STEM>` (or `<folder>/<STEM>`) back to `DCIM/` without overwriting |
 | `cardcull --restore-all [--json] [CARD_PATH]` | Atomically restore all rejected shots back to `DCIM/` without overwriting |
+| `cardcull --screenshot <OUT.PNG> [CARD_PATH]` | Render one offscreen headless Retina frame of the GUI to a PNG file |
 | `cardcull --help` / `-h` | Print CLI usage and keyboard shortcuts |
 
 ### Keyboard Shortcuts (GUI)
