@@ -1,0 +1,318 @@
+namespace cardcull
+
+@derive(Eq, Show)
+pub enum CliAction {
+    Help
+    Gui { path: Option<str> }
+    Scan { path: Option<str>, json: bool }
+    Largest { limit: u64, filter: FilterMode, path: Option<str>, json: bool }
+    Rejected { path: Option<str>, json: bool }
+    Restore { stem: str, path: Option<str>, json: bool }
+    RestoreAll { path: Option<str>, json: bool }
+    Error { message: str }
+}
+
+@derive(Eq, Copy)
+priv enum CliMode {
+    Gui
+    Scan
+    Largest
+    Rejected
+    Restore
+    RestoreAll
+}
+
+priv fn parse_decimal_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < '0' || ch > '9' { return .None }
+        let d = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+/// Parses CLI arguments into a structured `CliAction`.
+pub fn parse_cli_args(args: [str]) -> CliAction {
+    let mode: CliMode = .Gui
+    let mode_set = false
+    let json = false
+    let filter: FilterMode = .All
+    let positionals: Vec<str> = []
+
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            return .Help
+        } else if arg == "--scan" {
+            if mode_set { return .Error { message: "Conflicting mode flags: cannot combine multiple subcommands" } }
+            mode = .Scan
+            mode_set = true
+        } else if arg == "--largest" {
+            if mode_set { return .Error { message: "Conflicting mode flags: cannot combine multiple subcommands" } }
+            mode = .Largest
+            mode_set = true
+        } else if arg == "--rejected" {
+            if mode_set { return .Error { message: "Conflicting mode flags: cannot combine multiple subcommands" } }
+            mode = .Rejected
+            mode_set = true
+        } else if arg == "--restore" {
+            if mode_set { return .Error { message: "Conflicting mode flags: cannot combine multiple subcommands" } }
+            mode = .Restore
+            mode_set = true
+        } else if arg == "--restore-all" {
+            if mode_set { return .Error { message: "Conflicting mode flags: cannot combine multiple subcommands" } }
+            mode = .RestoreAll
+            mode_set = true
+        } else if arg == "--json" {
+            json = true
+        } else if arg == "--videos" {
+            filter = .VideosOnly
+        } else if arg == "--pairs" {
+            filter = .PairsOnly
+        } else if arg.starts_with("-") {
+            return .Error { message: "Unknown option: $arg (run 'cardcull --help' for usage)" }
+        } else {
+            positionals.push(arg.clone())
+        }
+    }
+
+    if !(filter is .All) && !(mode is .Largest) {
+        return .Error { message: "--videos and --pairs are only valid with --largest" }
+    }
+
+    match mode {
+        .Gui => {
+            if json {
+                return .Error { message: "--json requires a CLI subcommand (--scan, --largest, --rejected, --restore, or --restore-all)" }
+            }
+            if positionals.len() > 1 {
+                return .Error { message: "Expected at most one card path, got ${positionals.len()}" }
+            }
+            let path: Option<str> = if positionals.len() == 1 { .Some(positionals[0].clone()) } else { .None }
+            .Gui { path }
+        }
+        .Scan => {
+            if positionals.len() > 1 {
+                return .Error { message: "--scan accepts at most one card path" }
+            }
+            let path: Option<str> = if positionals.len() == 1 { .Some(positionals[0].clone()) } else { .None }
+            .Scan { path, json }
+        }
+        .Rejected => {
+            if positionals.len() > 1 {
+                return .Error { message: "--rejected accepts at most one card path" }
+            }
+            let path: Option<str> = if positionals.len() == 1 { .Some(positionals[0].clone()) } else { .None }
+            .Rejected { path, json }
+        }
+        .Largest => {
+            if positionals.is_empty() {
+                return .Largest { limit: 10, filter, path: .None, json }
+            }
+            if positionals.len() == 1 {
+                if parse_decimal_u64(positionals[0]) is .Some(n) {
+                    return .Largest { limit: n, filter, path: .None, json }
+                }
+                return .Largest { limit: 10, filter, path: .Some(positionals[0].clone()), json }
+            }
+            if positionals.len() == 2 {
+                let .Some(n) = parse_decimal_u64(positionals[0]) else {
+                    return .Error { message: "Expected numeric limit before path for --largest, got '${positionals[0]}'" }
+                }
+                return .Largest { limit: n, filter, path: .Some(positionals[1].clone()), json }
+            }
+            .Error { message: "--largest accepts at most [N] [CARD_PATH]" }
+        }
+        .Restore => {
+            if positionals.is_empty() {
+                return .Error { message: "--restore requires a <STEM> argument (e.g. cardcull --restore DSC_0001 [CARD_PATH])" }
+            }
+            if positionals.len() > 2 {
+                return .Error { message: "--restore accepts <STEM> [CARD_PATH]" }
+            }
+            let path: Option<str> = if positionals.len() == 2 { .Some(positionals[1].clone()) } else { .None }
+            .Restore { stem: positionals[0].clone(), path, json }
+        }
+        .RestoreAll => {
+            if positionals.len() > 1 {
+                return .Error { message: "--restore-all accepts at most one card path" }
+            }
+            let path: Option<str> = if positionals.len() == 1 { .Some(positionals[0].clone()) } else { .None }
+            .RestoreAll { path, json }
+        }
+    }
+}
+
+priv fn write_stdout_exit(text: str) -> u8 needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(text) {
+        .Ok(_) => 0u8
+        .Err(_e) => 1u8
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let text = """
+        cardcull — Zero-copy SD card photo & video culler (Nikon RAW+JPEG + MOV)
+
+        Usage:
+          cardcull [CARD_PATH]
+              Open the native darkroom GUI (auto-detects /Volumes/*/DCIM if omitted)
+          cardcull --scan [--json] [CARD_PATH]
+              Print a read-only summary of pairs, bursts, rejected totals, and largest videos
+          cardcull --largest [N] [--videos | --pairs] [--json] [CARD_PATH]
+              List the top N largest shots (default N = 10) sorted by total bytes descending
+          cardcull --rejected [--json] [CARD_PATH]
+              List rejected shots in <card>/_Rejected/ grouped by (folder, stem) with bytes saved
+          cardcull --restore <STEM> [--json] [CARD_PATH]
+              Atomically restore all paired files for <STEM> (or <folder>/<STEM>) back to DCIM/
+              (case-insensitive; refuses to overwrite existing files)
+          cardcull --restore-all [--json] [CARD_PATH]
+              Atomically restore all rejected shots back to DCIM/ (refuses to overwrite existing files)
+          cardcull --help
+              Show this help
+
+        Keyboard shortcuts in GUI:
+          ← / → or A / D   Previous / Next shot
+          K or Space       Keep and advance
+          X or Backspace   Move all paired files (.JPG + .NEF) atomically to <card>/_Rejected/
+          U                Undo last reject (moves files back to DCIM/)
+          Z                Toggle fast preview vs full-resolution decode
+          H                Toggle histogram & shot inspector
+          S                Toggle sort order (Capture time vs Largest first)
+          F                Cycle filter (All / Videos / RAW+JPG pairs)
+          O                Reveal current file in Finder (great for Spacebar QuickLook on .MOVs)
+          Esc / Q          Quit
+        """
+    let _ = try std.sys.Stdio.write_out(text)
+}
+
+/// Prints a terminal or JSON report for a card or folder (`--scan` mode).
+pub fn print_scan_report(card_root: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let inv = scan_card(card_root)
+    let rej = scan_rejected(card_root)
+    if json {
+        let payload = build_scan_json(inv, rej)
+        return write_stdout_exit(encode_pretty_json(payload))
+    }
+    write_stdout_exit(format_scan_text(inv, rej))
+}
+
+/// Prints the top N largest shots on a card (`--largest` mode).
+pub fn print_largest_report(card_root: str, limit: u64, filter_mode: FilterMode, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let inv = scan_card(card_root)
+    if json {
+        let payload = build_largest_json(inv, limit, filter_mode)
+        return write_stdout_exit(encode_pretty_json(payload))
+    }
+    write_stdout_exit(format_largest_text(inv, limit, filter_mode))
+}
+
+/// Prints all rejected shots grouped by `(folder, stem)` (`--rejected` mode).
+pub fn print_rejected_report(card_root: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let rej = scan_rejected(card_root)
+    if json {
+        return write_stdout_exit(encode_pretty_json(rej))
+    }
+    write_stdout_exit(format_rejected_text(rej))
+}
+
+/// Restores rejected shots matching `stem_query` and prints the result (`--restore` mode).
+pub fn run_restore_stem(card_root: str, stem_query: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let report = restore_stem(card_root, stem_query)
+    let exit_code: u8 = if report.matched_shots == 0 || !report.conflicts.is_empty() || report.skipped_shots > 0 {
+        1u8
+    } else {
+        0u8
+    }
+    if json {
+        let status = write_stdout_exit(encode_pretty_json(report))
+        return if status != 0u8 { status } else { exit_code }
+    }
+    let text = format_restore_text(report, .Some(stem_query.clone()))
+    if report.matched_shots == 0 {
+        std.sys.Stdio.eprintln(text.trim())
+        return 1u8
+    }
+    let status = write_stdout_exit(text)
+    if status != 0u8 { status } else { exit_code }
+}
+
+/// Restores all rejected shots on `card_root` and prints the result (`--restore-all` mode).
+pub fn run_restore_all(card_root: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let report = restore_all_rejected(card_root)
+    let exit_code: u8 = if !report.conflicts.is_empty() || report.skipped_shots > 0 {
+        1u8
+    } else {
+        0u8
+    }
+    if json {
+        let status = write_stdout_exit(encode_pretty_json(report))
+        return if status != 0u8 { status } else { exit_code }
+    }
+    let text = format_restore_text(report, .None)
+    let status = write_stdout_exit(text)
+    if status != 0u8 { status } else { exit_code }
+}
+
+priv fn resolve_initial_card(arg: Option<str>) -> str needs { std.sys.Fs } {
+    if arg is .Some(p) { return p.clone() }
+    let cards = discover_cards("/Volumes")
+    if cards.len() == 1 {
+        return cards[0].clone()
+    }
+    ""
+}
+
+priv fn require_card_target(arg: Option<str>, mode_flag: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let target = resolve_initial_card(arg)
+    if target.is_empty() {
+        std.sys.Stdio.eprintln("No mounted DCIM card auto-detected under /Volumes; pass a card path to $mode_flag.")
+        return .None
+    }
+    .Some(target)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        match parse_cli_args(args.view_of()) {
+            .Help => {
+                print_usage()
+                0u8
+            }
+            .Error { message } => {
+                std.sys.Stdio.eprintln(message)
+                2u8
+            }
+            .Scan { path, json } => {
+                let .Some(target) = require_card_target(path, "--scan") else { return 2u8 }
+                print_scan_report(target, json)
+            }
+            .Largest { limit, filter, path, json } => {
+                let .Some(target) = require_card_target(path, "--largest") else { return 2u8 }
+                print_largest_report(target, limit, filter, json)
+            }
+            .Rejected { path, json } => {
+                let .Some(target) = require_card_target(path, "--rejected") else { return 2u8 }
+                print_rejected_report(target, json)
+            }
+            .Restore { stem, path, json } => {
+                let .Some(target) = require_card_target(path, "--restore") else { return 2u8 }
+                run_restore_stem(target, stem, json)
+            }
+            .RestoreAll { path, json } => {
+                let .Some(target) = require_card_target(path, "--restore-all") else { return 2u8 }
+                run_restore_all(target, json)
+            }
+            .Gui { path } => {
+                let target = resolve_initial_card(path)
+                provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+                    run_gui(target)
+                }
+            }
+        }
+    }
+}

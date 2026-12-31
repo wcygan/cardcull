@@ -1,0 +1,513 @@
+namespace cardcull
+
+/// Metadata extracted from a JPEG APP1 EXIF block or a TIFF / Nikon NEF file.
+@derive(Eq, Show)
+pub struct ExifInfo {
+    pub orientation: u16 = 1u16
+    pub datetime_original: Option<str> = .None
+    pub timestamp_secs: Option<i64> = .None
+}
+
+/// Byte slice range `[offset, offset + len)` inside a file buffer.
+@derive(Eq, Show, Copy)
+pub struct ByteSpan {
+    pub offset: u64
+    pub len: u64
+}
+
+priv fn read_u16(data: [u8], pos: u64, le: bool) -> Option<u16> {
+    if pos + 2 > data.len() { return .None }
+    let b0 = data[pos].to_u64()
+    let b1 = data[pos + 1].to_u64()
+    let v = if le { b0 | (b1 << 8) } else { (b0 << 8) | b1 }
+    .Some(v.to_u16())
+}
+
+priv fn read_u32(data: [u8], pos: u64, le: bool) -> Option<u32> {
+    if pos + 4 > data.len() { return .None }
+    let b0 = data[pos].to_u64()
+    let b1 = data[pos + 1].to_u64()
+    let b2 = data[pos + 2].to_u64()
+    let b3 = data[pos + 3].to_u64()
+    let v = if le {
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    } else {
+        (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+    .Some(v.to_u32())
+}
+
+priv fn is_jpeg_slice(data: [u8], off: u64, len: u64) -> bool {
+    if len < 4 || off + len > data.len() { return false }
+    data[off] == 0xFFu8 && data[off + 1] == 0xD8u8
+}
+
+/// Reads an ASCII EXIF string tag (trimming trailing NUL/whitespace).
+priv fn read_ascii_tag(data: [u8], tiff_base: u64, count: u64, val_pos: u64, le: bool) -> Option<str> {
+    if count == 0 || count > 256 { return .None }
+    let start: u64 = if count <= 4 {
+        val_pos
+    } else {
+        let .Some(rel) = read_u32(data, val_pos, le) else { return .None }
+        tiff_base + rel.to_u64()
+    }
+    if start + count > data.len() { return .None }
+    let end: u64 = start + count
+    while end > start && (data[end - 1] == 0u8 || data[end - 1] == 32u8) {
+        end -= 1
+    }
+    if end == start { return .None }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(data[i])
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+/// Reads a single SHORT or LONG value from a TIFF IFD entry's value slot.
+priv fn read_int_tag(data: [u8], entry_type: u16, val_pos: u64, le: bool) -> Option<u64> {
+    if entry_type == 3u16 {
+        let .Some(v) = read_u16(data, val_pos, le) else { return .None }
+        return .Some(v.to_u64())
+    }
+    if entry_type == 4u16 || entry_type == 13u16 {
+        let .Some(v) = read_u32(data, val_pos, le) else { return .None }
+        return .Some(v.to_u64())
+    }
+    .None
+}
+
+/// Reads one or more LONG/IFD offsets from a TIFF entry (for SubIFDs or StripOffsets).
+priv fn read_u32_list(data: [u8], tiff_base: u64, entry_type: u16, count: u64, val_pos: u64, le: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if count == 0 || count > 32 { return out }
+    if entry_type == 3u16 {
+        if count == 1 {
+            if read_u16(data, val_pos, le) is .Some(v) { out.push(v.to_u64()) }
+            return out
+        }
+        if count == 2 {
+            if read_u16(data, val_pos, le) is .Some(v0) { out.push(v0.to_u64()) }
+            if read_u16(data, val_pos + 2, le) is .Some(v1) { out.push(v1.to_u64()) }
+            return out
+        }
+        let .Some(rel) = read_u32(data, val_pos, le) else { return out }
+        let base = tiff_base + rel.to_u64()
+        for i in 0..count {
+            if read_u16(data, base + i * 2, le) is .Some(v) { out.push(v.to_u64()) }
+        }
+        return out
+    }
+    if entry_type == 4u16 || entry_type == 13u16 {
+        if count == 1 {
+            if read_u32(data, val_pos, le) is .Some(v) { out.push(v.to_u64()) }
+            return out
+        }
+        let .Some(rel) = read_u32(data, val_pos, le) else { return out }
+        let base = tiff_base + rel.to_u64()
+        for i in 0..count {
+            if read_u32(data, base + i * 4, le) is .Some(v) { out.push(v.to_u64()) }
+        }
+    }
+    out
+}
+
+/// Parses an EXIF datetime `"YYYY:MM:DD HH:MM:SS"` into a monotonic second count.
+pub fn parse_exif_datetime_secs(text: str) -> Option<i64> {
+    if text.len() < 19 { return .None }
+    let year = parse_digits(text, 0, 4)?
+    let month = parse_digits(text, 5, 2)?
+    let day = parse_digits(text, 8, 2)?
+    let hour = parse_digits(text, 11, 2)?
+    let minute = parse_digits(text, 14, 2)?
+    let second = parse_digits(text, 17, 2)?
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let days = days_from_civil(year, month, day)
+    .Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+priv fn parse_digits(s: str, start: u64, len: u64) -> Option<i64> {
+    if start + len > s.len() { return .None }
+    let acc: i64 = 0
+    for i in start..(start + len) {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10 + (b - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
+priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv struct TiffScan {
+    pub candidates: Vec<ByteSpan>
+    pub exif: ExifInfo = ExifInfo {}
+}
+
+priv fn add_candidate(mut candidates: Vec<ByteSpan>, data: [u8], file_len: u64, abs_off: u64, len: u64, check_magic: bool) {
+    if len < 4 || len > file_len || abs_off > file_len - len { return }
+    if check_magic && !is_jpeg_slice(data, abs_off, len) { return }
+    candidates.push(ByteSpan { offset: abs_off, len })
+}
+
+/// Scans a Nikon Type-3 MakerNote (`"Nikon\0"` + 4 bytes + embedded TIFF header) for tag `0x0011` (`PreviewIFD`).
+priv fn scan_nikon_makernote(data: [u8], file_len: u64, moff: u64, check_magic: bool, mut candidates: Vec<ByteSpan>) {
+    if moff + 18 > data.len() { return }
+    if data[moff] != 0x4Eu8 || data[moff + 1] != 0x69u8 || data[moff + 2] != 0x6Bu8 || data[moff + 3] != 0x6Fu8 || data[moff + 4] != 0x6Eu8 || data[moff + 5] != 0x00u8 {
+        return
+    }
+    let mbase = moff + 10
+    if mbase + 8 > data.len() { return }
+    let b0 = data[mbase]
+    let b1 = data[mbase + 1]
+    let mle: bool = if b0 == 0x49u8 && b1 == 0x49u8 {
+        true
+    } else if b0 == 0x4Du8 && b1 == 0x4Du8 {
+        false
+    } else {
+        return
+    }
+    let .Some(magic) = read_u16(data, mbase + 2, mle) else { return }
+    if magic != 42u16 { return }
+    let .Some(first_ifd) = read_u32(data, mbase + 4, mle) else { return }
+    if first_ifd == 0u32 { return }
+
+    let mn_pos = mbase + first_ifd.to_u64()
+    let .Some(mn_entries_u16) = read_u16(data, mn_pos, mle) else { return }
+    let mn_entries = mn_entries_u16.to_u64()
+    if mn_entries > 512 || mn_pos + 2 + mn_entries * 12 > data.len() { return }
+
+    for i in 0..mn_entries {
+        let entry = mn_pos + 2 + i * 12
+        let .Some(tag) = read_u16(data, entry, mle) else { continue }
+        if tag != 0x0011u16 { continue }
+        let .Some(etype) = read_u16(data, entry + 2, mle) else { continue }
+        let .Some(preview_rel) = read_int_tag(data, etype, entry + 8, mle) else { continue }
+        if preview_rel == 0 { continue }
+
+        let ppos = mbase + preview_rel
+        let .Some(pentries_u16) = read_u16(data, ppos, mle) else { continue }
+        let pentries = pentries_u16.to_u64()
+        if pentries > 256 || ppos + 2 + pentries * 12 > data.len() { continue }
+
+        let jpeg_off: Option<u64> = .None
+        let jpeg_len: Option<u64> = .None
+        let strip_off: Option<u64> = .None
+        let strip_len: Option<u64> = .None
+
+        for j in 0..pentries {
+            let pe = ppos + 2 + j * 12
+            let .Some(ptag) = read_u16(data, pe, mle) else { continue }
+            let .Some(petype) = read_u16(data, pe + 2, mle) else { continue }
+            let .Some(pcount_u32) = read_u32(data, pe + 4, mle) else { continue }
+            let pcount = pcount_u32.to_u64()
+            let pval = pe + 8
+
+            if ptag == 0x0201u16 {
+                jpeg_off = read_int_tag(data, petype, pval, mle)
+            } else if ptag == 0x0202u16 {
+                jpeg_len = read_int_tag(data, petype, pval, mle)
+            } else if ptag == 0x0111u16 && pcount == 1 {
+                strip_off = read_int_tag(data, petype, pval, mle)
+            } else if ptag == 0x0117u16 && pcount == 1 {
+                strip_len = read_int_tag(data, petype, pval, mle)
+            }
+        }
+
+        if jpeg_off is .Some(off) {
+            if jpeg_len is .Some(len) {
+                add_candidate(mut candidates, data, file_len, mbase + off, len, check_magic)
+            }
+        }
+        if strip_off is .Some(off) {
+            if strip_len is .Some(len) {
+                add_candidate(mut candidates, data, file_len, mbase + off, len, check_magic)
+            }
+        }
+    }
+}
+
+/// Walks TIFF IFDs (IFD0 chain, SubIFDs, ExifIFD, Nikon MakerNote PreviewIFD) to collect EXIF info and embedded JPEG candidates.
+priv fn scan_tiff_core(data: [u8], tiff_base: u64, file_len: u64, check_magic: bool) -> TiffScan {
+    let result = TiffScan { candidates: [] }
+    if tiff_base + 8 > data.len() { return result }
+    let b0 = data[tiff_base]
+    let b1 = data[tiff_base + 1]
+    let le: bool = if b0 == 0x49u8 && b1 == 0x49u8 {
+        true
+    } else if b0 == 0x4Du8 && b1 == 0x4Du8 {
+        false
+    } else {
+        return result
+    }
+    let .Some(magic) = read_u16(data, tiff_base + 2, le) else { return result }
+    if magic != 42u16 { return result }
+    let .Some(first_ifd) = read_u32(data, tiff_base + 4, le) else { return result }
+
+    let queue: Vec<u64> = []
+    let visited: Vec<u64> = []
+    let seen_orientation: bool = false
+    if first_ifd > 0u32 {
+        queue.push(first_ifd.to_u64())
+    }
+
+    let steps: u64 = 0
+    while !queue.is_empty() && steps < 64 {
+        steps += 1
+        let rel_ifd = try { queue.pop()? } catch { NotFound => break }
+        if rel_ifd == 0 || visited.contains(rel_ifd) { continue }
+        visited.push(rel_ifd)
+
+        let pos = tiff_base + rel_ifd
+        let .Some(num_entries_u16) = read_u16(data, pos, le) else { continue }
+        let num_entries = num_entries_u16.to_u64()
+        if num_entries > 512 || pos + 2 + num_entries * 12 > data.len() { continue }
+
+        let jpeg_off: Option<u64> = .None
+        let jpeg_len: Option<u64> = .None
+        let strip_off: Option<u64> = .None
+        let strip_len: Option<u64> = .None
+
+        for i in 0..num_entries {
+            let entry = pos + 2 + i * 12
+            let .Some(tag) = read_u16(data, entry, le) else { continue }
+            let .Some(etype) = read_u16(data, entry + 2, le) else { continue }
+            let .Some(count_u32) = read_u32(data, entry + 4, le) else { continue }
+            let count = count_u32.to_u64()
+            let val_pos = entry + 8
+
+            if tag == 0x0112u16 && !seen_orientation {
+                if read_int_tag(data, etype, val_pos, le) is .Some(ori) {
+                    if ori >= 1 && ori <= 8 {
+                        result.exif.orientation = ori.to_u16()
+                        seen_orientation = true
+                    }
+                }
+            } else if tag == 0x014Au16 {
+                // SubIFDs (Nikon NEF stores full-resolution JPEG preview here)
+                let subs = read_u32_list(data, tiff_base, etype, count, val_pos, le)
+                for s in subs {
+                    if s > 0 && !visited.contains(s) {
+                        queue.push(s)
+                    }
+                }
+            } else if tag == 0x8769u16 {
+                // ExifIFD
+                if read_int_tag(data, etype, val_pos, le) is .Some(ex) {
+                    if ex > 0 && !visited.contains(ex) {
+                        queue.push(ex)
+                    }
+                }
+            } else if tag == 0x927Cu16 && count >= 18 {
+                // Nikon MakerNote (may hold PreviewIFD at tag 0x0011)
+                if read_u32(data, val_pos, le) is .Some(rel_mn) {
+                    scan_nikon_makernote(data, file_len, tiff_base + rel_mn.to_u64(), check_magic, mut result.candidates)
+                }
+            } else if tag == 0x9003u16 || (tag == 0x0132u16 && result.exif.datetime_original.is_none()) {
+                // DateTimeOriginal (0x9003) preferred over DateTime (0x0132)
+                if read_ascii_tag(data, tiff_base, count, val_pos, le) is .Some(dt) {
+                    let ts = parse_exif_datetime_secs(dt)
+                    if tag == 0x9003u16 || result.exif.datetime_original.is_none() {
+                        result.exif.datetime_original = .Some(dt)
+                        result.exif.timestamp_secs = ts
+                    }
+                }
+            } else if tag == 0x0201u16 {
+                // JPEGInterchangeFormat
+                jpeg_off = read_int_tag(data, etype, val_pos, le)
+            } else if tag == 0x0202u16 {
+                // JPEGInterchangeFormatLength
+                jpeg_len = read_int_tag(data, etype, val_pos, le)
+            } else if tag == 0x0111u16 && count == 1 {
+                // Single-strip StripOffsets (some Nikon previews use strip tags)
+                strip_off = read_int_tag(data, etype, val_pos, le)
+            } else if tag == 0x0117u16 && count == 1 {
+                // Single-strip StripByteCounts
+                strip_len = read_int_tag(data, etype, val_pos, le)
+            }
+        }
+
+        if jpeg_off is .Some(off) {
+            if jpeg_len is .Some(len) {
+                add_candidate(mut result.candidates, data, file_len, tiff_base + off, len, check_magic)
+            }
+        }
+
+        if strip_off is .Some(off) {
+            if strip_len is .Some(len) {
+                add_candidate(mut result.candidates, data, file_len, tiff_base + off, len, check_magic)
+            }
+        }
+
+        let next_pos = pos + 2 + num_entries * 12
+        if read_u32(data, next_pos, le) is .Some(next_ifd) {
+            if next_ifd > 0u32 && !visited.contains(next_ifd.to_u64()) {
+                queue.push(next_ifd.to_u64())
+            }
+        }
+    }
+
+    result
+}
+
+/// Finds the largest embedded JPEG span inside a TIFF/NEF file buffer.
+pub fn find_embedded_jpeg_span(data: [u8]) -> Option<ByteSpan> {
+    let scan = scan_tiff_core(data, 0, data.len(), true)
+    let best: Option<ByteSpan> = .None
+    for cand in scan.candidates {
+        let better = match best {
+            .None => true
+            .Some(prev) => cand.len > prev.len
+        }
+        if better {
+            best = .Some(cand)
+        }
+    }
+    best
+}
+
+/// Extracts the largest embedded JPEG preview bytes from a Nikon `.NEF`/`.NRW` (or TIFF RAW) buffer.
+pub fn extract_embedded_jpeg(data: [u8]) -> Option<Vec<u8>> {
+    let .Some(span) = find_embedded_jpeg_span(data) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(span.len)
+    for i in span.offset..(span.offset + span.len) {
+        out.push_byte(data[i])
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv const NEF_IFD_PREFIX_BYTES: u64 = 524_288
+
+priv fn close_fd_best_effort(move fd: std.os.Fd) needs { std.sys.Fs } {
+    match try std.sys.Fs.close(move fd) {
+        .Ok(()) => {}
+        .Err(_e) => {}
+    }
+}
+
+/// Extracts the largest embedded JPEG from a TIFF/NEF file using bounded `read_at` I/O
+/// (reads only the IFD prefix and the winning JPEG span, skipping multi-MB RAW sensor data).
+pub fn extract_embedded_jpeg_from_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return .None }
+    let size_res = try std.sys.Fs.size(fd)
+    let .Ok(file_len) = size_res else {
+        close_fd_best_effort(move fd)
+        return .None
+    }
+    if file_len < 12 {
+        close_fd_best_effort(move fd)
+        return .None
+    }
+
+    let prefix_len = if file_len < NEF_IFD_PREFIX_BYTES { file_len } else { NEF_IFD_PREFIX_BYTES }
+    let hdr = std.bytes.Bytes.with_capacity(prefix_len)
+    let hdr_res = try std.sys.Fs.read_at(fd, 0, prefix_len, mut hdr)
+    if hdr_res is .Err(_e) {
+        close_fd_best_effort(move fd)
+        return .None
+    }
+
+    let scan = scan_tiff_core(hdr.view_of(), 0, file_len, false)
+    let cands = scan.candidates
+    cands.sort_by { a, b =>
+        if a.len > b.len {
+            .Less
+        } else if a.len < b.len {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let winner: Option<ByteSpan> = .None
+    let hdr_view = hdr.view_of()
+    let sig = std.bytes.Bytes.with_capacity(2)
+    for cand in cands {
+        let is_jpeg = if cand.offset + 2 <= hdr_view.len() {
+            hdr_view[cand.offset] == 0xFFu8 && hdr_view[cand.offset + 1] == 0xD8u8
+        } else {
+            sig.clear()
+            let r = try std.sys.Fs.read_at(fd, cand.offset, 2, mut sig)
+            if r is .Ok(n) {
+                let sv = sig.view_of()
+                n >= 2 && sv[0] == 0xFFu8 && sv[1] == 0xD8u8
+            } else {
+                false
+            }
+        }
+        if is_jpeg {
+            winner = .Some(cand)
+            break
+        }
+    }
+
+    if winner is .Some(span) {
+        if span.offset + span.len <= hdr_view.len() {
+            let out = std.bytes.Bytes.with_capacity(span.len)
+            for i in span.offset..(span.offset + span.len) {
+                out.push_byte(hdr_view[i])
+            }
+            close_fd_best_effort(move fd)
+            return .Some(std.bytes.Bytes.into_vec(move out))
+        }
+        let out = std.bytes.Bytes.with_capacity(span.len)
+        let body_res = try std.sys.Fs.read_at(fd, span.offset, span.len, mut out)
+        close_fd_best_effort(move fd)
+        if body_res is .Ok(n) {
+            if n == span.len {
+                return .Some(std.bytes.Bytes.into_vec(move out))
+            }
+        }
+        return .None
+    }
+
+    close_fd_best_effort(move fd)
+    if file_len <= prefix_len { return .None }
+
+    // Fallback for uncommon TIFF layouts whose IFDs sit past 512 KiB
+    let full = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    extract_embedded_jpeg(full.view_of())
+}
+
+/// Reads EXIF orientation and DateTimeOriginal from either a JPEG (APP1) or TIFF/NEF buffer.
+pub fn read_exif_info(data: [u8]) -> ExifInfo {
+    if data.len() < 12 { return ExifInfo {} }
+    // TIFF / NEF directly
+    if (data[0] == 0x49u8 && data[1] == 0x49u8) || (data[0] == 0x4Du8 && data[1] == 0x4Du8) {
+        return scan_tiff_core(data, 0, data.len(), false).exif
+    }
+    // JPEG: scan segments for APP1 (0xFF 0xE1) with "Exif\0\0"
+    if data[0] == 0xFFu8 && data[1] == 0xD8u8 {
+        let pos: u64 = 2
+        let segs: u64 = 0
+        while pos + 4 <= data.len() && segs < 64 {
+            segs += 1
+            if data[pos] != 0xFFu8 { break }
+            let marker = data[pos + 1]
+            // SOS (0xDA) or EOI (0xD9) ends header segments
+            if marker == 0xDAu8 || marker == 0xD9u8 { break }
+            let .Some(seg_len_u16) = read_u16(data, pos + 2, false) else { break }
+            let seg_len = seg_len_u16.to_u64()
+            if seg_len < 2 || pos + 2 + seg_len > data.len() { break }
+            if marker == 0xE1u8 && seg_len >= 14 {
+                let h = pos + 4
+                if data[h] == 69u8 && data[h + 1] == 120u8 && data[h + 2] == 105u8 && data[h + 3] == 102u8 && data[h + 4] == 0u8 && data[h + 5] == 0u8 {
+                    return scan_tiff_core(data, h + 6, data.len(), false).exif
+                }
+            }
+            pos = pos + 2 + seg_len
+        }
+    }
+    ExifInfo {}
+}

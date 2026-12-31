@@ -1,0 +1,224 @@
+namespace cardcull
+
+/// 64-bin RGB + Luma histogram with highlight/shadow clipping percentages (in tenths of a percent).
+@derive(Eq, Show)
+pub struct Histogram {
+    pub luma: Vec<u32>
+    pub red: Vec<u32>
+    pub green: Vec<u32>
+    pub blue: Vec<u32>
+    pub peak: u32
+    pub highlight_clip_permille: u32
+    pub shadow_clip_permille: u32
+}
+
+pub struct DecodedPreview {
+    pub width: u32
+    pub height: u32
+    pub orig_width: u32
+    pub orig_height: u32
+    pub rgba: Vec<u8>
+    pub histogram: Histogram
+}
+
+pub fn empty_histogram() -> Histogram {
+    let luma: Vec<u32> = []
+    let red: Vec<u32> = []
+    let green: Vec<u32> = []
+    let blue: Vec<u32> = []
+    for _i in 0..64 {
+        luma.push(0u32)
+        red.push(0u32)
+        green.push(0u32)
+        blue.push(0u32)
+    }
+    Histogram {
+        luma,
+        red,
+        green,
+        blue,
+        peak: 1u32,
+        highlight_clip_permille: 0u32,
+        shadow_clip_permille: 0u32,
+    }
+}
+
+/// Computes a 64-bin RGB + Luma histogram and clipping stats from straight-alpha RGBA8 pixels.
+pub fn compute_histogram(rgba: [u8]) -> Histogram {
+    let h = empty_histogram()
+    let total_px = rgba.len() / 4
+    if total_px == 0 { return h }
+
+    let hi_clip: u64 = 0
+    let lo_clip: u64 = 0
+    let peak: u32 = 1u32
+
+    for px in 0..total_px {
+        let base = px * 4
+        let r = rgba[base].to_u64()
+        let g = rgba[base + 1].to_u64()
+        let b = rgba[base + 2].to_u64()
+        // Rec.709 integer luma approximation
+        let y = (r * 54 + g * 183 + b * 19) >> 8
+
+        if y >= 252 { hi_clip += 1 }
+        if y <= 3 { lo_clip += 1 }
+
+        let rb = r >> 2
+        let gb = g >> 2
+        let bb = b >> 2
+        let yb = y >> 2
+
+        let rv = h.red[rb] + 1u32
+        let gv = h.green[gb] + 1u32
+        let bv = h.blue[bb] + 1u32
+        let yv = h.luma[yb] + 1u32
+        let _ = try h.red.replace(rb, rv)
+        let _ = try h.green.replace(gb, gv)
+        let _ = try h.blue.replace(bb, bv)
+        let _ = try h.luma.replace(yb, yv)
+        if yv > peak { peak = yv }
+    }
+
+    h.peak = peak
+    h.highlight_clip_permille = ((hi_clip * 1000) / total_px).to_u32()
+    h.shadow_clip_permille = ((lo_clip * 1000) / total_px).to_u32()
+    h
+}
+
+/// Computes aspect-preserving fit dimensions inside `(max_w, max_h)`.
+pub fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0u32 || src_h == 0u32 || max_w == 0u32 || max_h == 0u32 {
+        return (1u32, 1u32)
+    }
+    if src_w <= max_w && src_h <= max_h {
+        return (src_w, src_h)
+    }
+    let lhs = src_w.to_u64() * max_h.to_u64()
+    let rhs = max_w.to_u64() * src_h.to_u64()
+    if lhs >= rhs {
+        let out_w = max_w
+        let out_h = ((src_h.to_u64() * max_w.to_u64()) / src_w.to_u64()).to_u32()
+        return (out_w, if out_h == 0u32 { 1u32 } else { out_h })
+    }
+    let out_h = max_h
+    let out_w = ((src_w.to_u64() * max_h.to_u64()) / src_h.to_u64()).to_u32()
+    (if out_w == 0u32 { 1u32 } else { out_w }, out_h)
+}
+
+/// Applies common EXIF orientations (3 = 180°, 6 = 90° CW, 8 = 90° CCW).
+pub fn apply_orientation(move img: image.Image, orientation: u16) -> image.Image {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if orientation == 6u16 {
+        // 90° clockwise: (x, y) -> (h - 1 - y, x)
+        let out = std.bytes.Bytes.with_capacity(w * h * 4)
+        for nx in 0..(w * h * 4) { let _ = nx; out.push_byte(0u8) }
+        let buf = std.bytes.Bytes.into_vec(move out)
+        for y in 0..h {
+            for x in 0..w {
+                let src = (y * w + x) * 4
+                let dx = h - 1 - y
+                let dy = x
+                let dst = (dy * h + dx) * 4
+                let _ = try buf.replace(dst, img.pixels[src])
+                let _ = try buf.replace(dst + 1, img.pixels[src + 1])
+                let _ = try buf.replace(dst + 2, img.pixels[src + 2])
+                let _ = try buf.replace(dst + 3, img.pixels[src + 3])
+            }
+        }
+        return image.Image { w: img.h, h: img.w, pixels: buf }
+    }
+    if orientation == 8u16 {
+        // 90° counter-clockwise: (x, y) -> (y, w - 1 - x)
+        let out = std.bytes.Bytes.with_capacity(w * h * 4)
+        for nx in 0..(w * h * 4) { let _ = nx; out.push_byte(0u8) }
+        let buf = std.bytes.Bytes.into_vec(move out)
+        for y in 0..h {
+            for x in 0..w {
+                let src = (y * w + x) * 4
+                let dx = y
+                let dy = w - 1 - x
+                let dst = (dy * h + dx) * 4
+                let _ = try buf.replace(dst, img.pixels[src])
+                let _ = try buf.replace(dst + 1, img.pixels[src + 1])
+                let _ = try buf.replace(dst + 2, img.pixels[src + 2])
+                let _ = try buf.replace(dst + 3, img.pixels[src + 3])
+            }
+        }
+        return image.Image { w: img.h, h: img.w, pixels: buf }
+    }
+    if orientation == 3u16 {
+        // 180°
+        let out = std.bytes.Bytes.with_capacity(w * h * 4)
+        for nx in 0..(w * h * 4) { let _ = nx; out.push_byte(0u8) }
+        let buf = std.bytes.Bytes.into_vec(move out)
+        for y in 0..h {
+            for x in 0..w {
+                let src = (y * w + x) * 4
+                let dx = w - 1 - x
+                let dy = h - 1 - y
+                let dst = (dy * w + dx) * 4
+                let _ = try buf.replace(dst, img.pixels[src])
+                let _ = try buf.replace(dst + 1, img.pixels[src + 1])
+                let _ = try buf.replace(dst + 2, img.pixels[src + 2])
+                let _ = try buf.replace(dst + 3, img.pixels[src + 3])
+            }
+        }
+        return image.Image { w: img.w, h: img.h, pixels: buf }
+    }
+    img
+}
+
+/// Decodes a JPEG or Nikon `.NEF` (via embedded JPEG preview), computes histogram, and scales to fit.
+pub fn decode_shot_preview(shot: Shot, max_w: u32, max_h: u32, full_res: bool) -> Option<DecodedPreview> needs { std.sys.Fs } {
+    if shot.kind is .Video { return .None }
+
+    let jpeg_bytes: Vec<u8> = if shot.kind is .PhotoRaw {
+        let .Some(extracted) = extract_embedded_jpeg_from_file(shot.preview_path) else { return .None }
+        extracted
+    } else {
+        try { std.sys.Fs.read(shot.preview_path)? } catch { std.sys.IoError { .. } => return .None }
+    }
+
+    let caps = image.Caps { max_pixels: 100_000_000u64, max_chunks: 4096u64 }
+    // image.jpeg_decode scale is in eighths (8 = full res, 4 = 1/2 res fast DCT decode)
+    let scale: u32 = if full_res { 8u32 } else { 4u32 }
+    let decoded: image.Image = match try image.jpeg_decode(jpeg_bytes.view_of(), caps, scale) {
+        .Ok(img) => move img
+        .Err(_e) => match try image.decode(jpeg_bytes.view_of(), caps) {
+            .Ok(img2) => move img2
+            .Err(_e2) => return .None
+        }
+    }
+
+    let oriented = apply_orientation(move decoded, shot.orientation)
+    let orig_w = oriented.w
+    let orig_h = oriented.h
+    let hist = compute_histogram(oriented.pixels.view_of())
+
+    let (fit_w, fit_h) = fit_dimensions(oriented.w, oriented.h, max_w, max_h)
+    let final_img: image.Image = if fit_w != oriented.w || fit_h != oriented.h {
+        match try image.resize(oriented, fit_w, fit_h) {
+            .Ok(resized) => move resized
+            .Err(_e) => move oriented
+        }
+    } else {
+        move oriented
+    }
+
+    .Some(DecodedPreview {
+        width: final_img.w,
+        height: final_img.h,
+        orig_width: orig_w,
+        orig_height: orig_h,
+        rgba: final_img.pixels,
+        histogram: hist,
+    })
+}
+
+pub fn format_percent_tenths(permille: u32) -> str {
+    let whole = permille / 10u32
+    let frac = permille % 10u32
+    "$whole.$frac%"
+}

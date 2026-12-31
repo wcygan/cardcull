@@ -1,0 +1,660 @@
+namespace cardcull
+
+@derive(Eq, Show, std.Json)
+pub struct RejectedFile {
+    pub filename: str
+    pub rejected_path: str
+    pub bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RejectedShot {
+    pub folder: str
+    pub stem: str
+    pub kind: str
+    pub file_count: u64
+    pub total_bytes: u64
+    pub files: Vec<RejectedFile>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RejectedInventory {
+    pub card_root: str
+    pub rejected_dir: str
+    pub total_shots: u64 = 0
+    pub total_files: u64 = 0
+    pub total_bytes: u64 = 0
+    pub shots: Vec<RejectedShot>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RestoredFile {
+    pub rejected_path: str
+    pub restored_path: str
+    pub bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RestoreConflict {
+    pub folder: str
+    pub stem: str
+    pub rejected_path: str
+    pub dest_path: str
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RestoreReport {
+    pub card_root: str
+    pub restore_root: str
+    pub matched_shots: u64 = 0
+    pub restored_shots: u64 = 0
+    pub restored_files: u64 = 0
+    pub restored_bytes: u64 = 0
+    pub skipped_shots: u64 = 0
+    pub restored: Vec<RestoredFile>
+    pub conflicts: Vec<RestoreConflict>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScanStatsJson {
+    pub shots: u64
+    pub pairs: u64
+    pub jpeg_only: u64
+    pub raw_only: u64
+    pub videos: u64
+    pub burst_clusters: u64
+    pub total_bytes: u64
+    pub video_bytes: u64
+    pub photo_bytes: u64
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub struct RejectedSummaryJson {
+    pub shots: u64
+    pub files: u64
+    pub total_bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShotSummaryJson {
+    pub folder: str
+    pub stem: str
+    pub kind: str
+    pub total_bytes: u64
+    pub size_human: str
+    pub file_count: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScanReportJson {
+    pub card_root: str
+    pub stats: ScanStatsJson
+    pub rejected: RejectedSummaryJson
+    pub largest_videos: Vec<ShotSummaryJson>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LargestReportJson {
+    pub card_root: str
+    pub limit: u64
+    pub filter: str
+    pub total_matching: u64
+    pub shots: Vec<ShotSummaryJson>
+}
+
+priv struct RejectedRawEntry {
+    pub folder: str
+    pub stem: str
+    pub stem_lower: str
+    pub ext: str
+    pub filename: str
+    pub rejected_path: str
+    pub bytes: u64
+}
+
+priv fn rej_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn rej_split_stem_ext(filename: str) -> (str, str) {
+    let last_dot: Option<u64> = .None
+    for i in 0..filename.len() {
+        if filename.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot) = last_dot else { return (filename.clone(), "") }
+    if dot == 0 || dot + 1 >= filename.len() {
+        return (filename.clone(), "")
+    }
+    let stem = filename[0..dot].clone()
+    let ext = rej_ascii_lower(filename[(dot + 1)..filename.len()].clone())
+    (stem, ext)
+}
+
+priv fn rej_is_hidden(name: str) -> bool {
+    name.is_empty() || name.starts_with(".")
+}
+
+priv fn rej_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rej_is_jpeg_ext(ext: str) -> bool {
+    ext == "jpg" || ext == "jpeg" || ext == "hif"
+}
+
+priv fn rej_is_raw_ext(ext: str) -> bool {
+    ext == "nef" || ext == "nrw" || ext == "dng" || ext == "cr2" || ext == "cr3" || ext == "arw" || ext == "raf"
+}
+
+priv fn rej_is_video_ext(ext: str) -> bool {
+    ext == "mov" || ext == "mp4" || ext == "avi"
+}
+
+priv fn rej_classify_kind(files: [RejectedFile]) -> str {
+    let has_jpg = false
+    let has_raw = false
+    let has_vid = false
+    for f in files {
+        let (_stem, ext) = rej_split_stem_ext(f.filename)
+        if rej_is_jpeg_ext(ext) {
+            has_jpg = true
+        } else if rej_is_raw_ext(ext) {
+            has_raw = true
+        } else if rej_is_video_ext(ext) {
+            has_vid = true
+        }
+    }
+    if has_jpg && has_raw { return "RAW+JPG" }
+    if has_vid { return "VIDEO" }
+    if has_jpg { return "JPG" }
+    if has_raw { return "RAW" }
+    "FILE"
+}
+
+priv fn rej_format_shot_label(folder: str, stem: str) -> str {
+    if folder.is_empty() {
+        stem.clone()
+    } else {
+        "$folder/$stem"
+    }
+}
+
+priv fn rej_filter_label(filter_mode: FilterMode) -> str {
+    match filter_mode {
+        .All => "all"
+        .VideosOnly => "videos"
+        .PairsOnly => "pairs"
+    }
+}
+
+priv fn rej_resolve_rejected_dir(card_root: str) -> (str, bool) needs { std.sys.Fs } {
+    let upper = std.path.join(card_root, "_Rejected")
+    if rej_path_exists(upper) { return (upper, true) }
+    let lower = std.path.join(card_root, "_rejected")
+    if rej_path_exists(lower) { return (lower, true) }
+    (upper, false)
+}
+
+priv fn rej_resolve_restore_root(card_root: str) -> str needs { std.sys.Fs } {
+    let dcim_upper = std.path.join(card_root, "DCIM")
+    if rej_path_exists(dcim_upper) { return dcim_upper }
+    let dcim_lower = std.path.join(card_root, "dcim")
+    if rej_path_exists(dcim_lower) { return dcim_lower }
+    card_root.clone()
+}
+
+priv fn rej_collect_files(dir_path: str, folder_label: str, mut out: Vec<RejectedRawEntry>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir_path)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if rej_is_hidden(entry.name) { continue }
+        let full = std.path.join(dir_path, entry.name)
+        let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind is .Dir {
+            let sub_label = if folder_label.is_empty() {
+                entry.name.clone()
+            } else {
+                std.path.join(folder_label, entry.name)
+            }
+            rej_collect_files(full, sub_label, mut out)
+        } else if st.kind is .File {
+            let (stem, ext) = rej_split_stem_ext(entry.name)
+            out.push(RejectedRawEntry {
+                folder: folder_label.clone(),
+                stem_lower: rej_ascii_lower(stem),
+                stem,
+                ext,
+                filename: entry.name.clone(),
+                rejected_path: full,
+                bytes: st.len,
+            })
+        }
+    }
+}
+
+/// Scans `<card_root>/_Rejected/` recursively (ignoring hidden files) and groups files by `(folder, stem)`.
+pub fn scan_rejected(card_root: str) -> RejectedInventory needs { std.sys.Fs } {
+    let (rejected_dir, exists) = rej_resolve_rejected_dir(card_root)
+    if !exists {
+        return RejectedInventory {
+            card_root: card_root.clone(),
+            rejected_dir,
+            shots: [],
+        }
+    }
+
+    let entries: Vec<RejectedRawEntry> = []
+    rej_collect_files(rejected_dir, "", mut entries)
+
+    let key_to_idx: Map<str, u64> = Map.new()
+    let shots: Vec<RejectedShot> = []
+
+    for e in entries {
+        let group_prefix = if rej_is_video_ext(e.ext) { "v:" } else { "p:" }
+        let key = "$group_prefix${rej_ascii_lower(e.folder)}/${e.stem_lower}"
+        let rfile = RejectedFile {
+            filename: e.filename.clone(),
+            rejected_path: e.rejected_path.clone(),
+            bytes: e.bytes,
+        }
+        if key_to_idx.lookup(key) is .Some(idx) {
+            if shots.get_cloned(idx) is .Some(existing) {
+                let updated = existing
+                updated.files.push(move rfile)
+                updated.total_bytes += e.bytes
+                let _ = try shots.replace(idx, move updated)
+            }
+        } else {
+            let files: Vec<RejectedFile> = []
+            files.push(move rfile)
+            let idx = shots.len()
+            key_to_idx.insert(move key, idx)
+            shots.push(RejectedShot {
+                folder: e.folder.clone(),
+                stem: e.stem.clone(),
+                kind: "",
+                file_count: 1,
+                total_bytes: e.bytes,
+                files,
+            })
+        }
+    }
+
+    let total_files: u64 = 0
+    let total_bytes: u64 = 0
+    for i in 0..shots.len() {
+        if shots.get_cloned(i) is .Some(s) {
+            let updated = s
+            updated.files.sort_by { a, b =>
+                if a.filename < b.filename {
+                    .Less
+                } else if a.filename > b.filename {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+            updated.kind = rej_classify_kind(updated.files.view_of())
+            updated.file_count = updated.files.len()
+            total_files += updated.file_count
+            total_bytes += updated.total_bytes
+            let _ = try shots.replace(i, move updated)
+        }
+    }
+
+    shots.sort_by { a, b =>
+        if a.folder < b.folder {
+            .Less
+        } else if a.folder > b.folder {
+            .Greater
+        } else if a.stem < b.stem {
+            .Less
+        } else if a.stem > b.stem {
+            .Greater
+        } else if a.kind < b.kind {
+            .Less
+        } else if a.kind > b.kind {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    RejectedInventory {
+        card_root: card_root.clone(),
+        rejected_dir,
+        total_shots: shots.len(),
+        total_files,
+        total_bytes,
+        shots,
+    }
+}
+
+priv fn restore_single_shot(restore_root: str, shot: RejectedShot, mut report: RestoreReport) needs { std.sys.Fs } {
+    let dest_dir = if shot.folder.is_empty() {
+        restore_root.clone()
+    } else {
+        std.path.join(restore_root, shot.folder)
+    }
+
+    // Refuse to overwrite if ANY destination file in the shot already exists (keeps pairs atomic).
+    let has_conflict = false
+    for f in shot.files {
+        let dst = std.path.join(dest_dir, f.filename)
+        if rej_path_exists(dst) {
+            has_conflict = true
+            report.conflicts.push(RestoreConflict {
+                folder: shot.folder.clone(),
+                stem: shot.stem.clone(),
+                rejected_path: f.rejected_path.clone(),
+                dest_path: dst,
+                reason: "destination already exists",
+            })
+        }
+    }
+    if has_conflict {
+        report.skipped_shots += 1
+        return
+    }
+
+    let mk = try std.sys.Fs.make_dir_all(dest_dir)
+    if mk is .Err(_e) {
+        report.skipped_shots += 1
+        for f in shot.files {
+            let dst = std.path.join(dest_dir, f.filename)
+            report.conflicts.push(RestoreConflict {
+                folder: shot.folder.clone(),
+                stem: shot.stem.clone(),
+                rejected_path: f.rejected_path.clone(),
+                dest_path: dst,
+                reason: "failed to create destination directory",
+            })
+        }
+        return
+    }
+
+    let moved_now: Vec<RestoredFile> = []
+    for f in shot.files {
+        let dst = std.path.join(dest_dir, f.filename)
+        let res = try std.sys.Fs.rename(f.rejected_path, dst)
+        if res is .Err(_e) {
+            while !moved_now.is_empty() {
+                let prev = try { moved_now.pop()? } catch { NotFound => break }
+                let _ = try std.sys.Fs.rename(prev.restored_path, prev.rejected_path)
+            }
+            report.skipped_shots += 1
+            report.conflicts.push(RestoreConflict {
+                folder: shot.folder.clone(),
+                stem: shot.stem.clone(),
+                rejected_path: f.rejected_path.clone(),
+                dest_path: dst,
+                reason: "rename failed",
+            })
+            return
+        }
+        moved_now.push(RestoredFile {
+            rejected_path: f.rejected_path.clone(),
+            restored_path: dst,
+            bytes: f.bytes,
+        })
+    }
+
+    report.restored_shots += 1
+    for m in moved_now {
+        report.restored_files += 1
+        report.restored_bytes += m.bytes
+        report.restored.push(RestoredFile {
+            rejected_path: m.rejected_path.clone(),
+            restored_path: m.restored_path.clone(),
+            bytes: m.bytes,
+        })
+    }
+}
+
+/// Restores all rejected shots matching `stem_query` (case-insensitive `<STEM>` or `<folder>/<STEM>`) atomically.
+/// Refuses to overwrite existing destination files.
+pub fn restore_stem(card_root: str, stem_query: str) -> RestoreReport needs { std.sys.Fs } {
+    let inv = scan_rejected(card_root)
+    let restore_root = rej_resolve_restore_root(card_root)
+    let report = RestoreReport {
+        card_root: card_root.clone(),
+        restore_root: restore_root.clone(),
+        restored: [],
+        conflicts: [],
+    }
+
+    let query_norm = rej_ascii_lower(stem_query.trim())
+    if query_norm.is_empty() { return report }
+    let has_slash = query_norm.contains("/")
+
+    for shot in inv.shots {
+        let matched = if has_slash {
+            rej_ascii_lower(rej_format_shot_label(shot.folder, shot.stem)) == query_norm
+        } else {
+            rej_ascii_lower(shot.stem) == query_norm
+        }
+        if matched {
+            report.matched_shots += 1
+            restore_single_shot(restore_root, shot, mut report)
+        }
+    }
+    report
+}
+
+/// Restores every rejected shot under `<card_root>/_Rejected/` back to `<card_root>/DCIM/` (or `<card_root>/`).
+/// Refuses to overwrite existing destination files; non-conflicting shots still restore cleanly.
+pub fn restore_all_rejected(card_root: str) -> RestoreReport needs { std.sys.Fs } {
+    let inv = scan_rejected(card_root)
+    let restore_root = rej_resolve_restore_root(card_root)
+    let report = RestoreReport {
+        card_root: card_root.clone(),
+        restore_root: restore_root.clone(),
+        restored: [],
+        conflicts: [],
+    }
+
+    for shot in inv.shots {
+        report.matched_shots += 1
+        restore_single_shot(restore_root, shot, mut report)
+    }
+    report
+}
+
+/// Encodes any `std.Json` value as pretty-printed JSON with a trailing newline.
+pub fn encode_pretty_json<T: std.Json>(val: T) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(val, std.json.PrettyOptions {}, mut out)
+    out.push_byte('\n')
+    match try out.to_str() {
+        .Ok(text) => move text
+        .Err(_e) => "{}\n"
+    }
+}
+
+priv fn make_shot_summary_json(shot: Shot) -> ShotSummaryJson {
+    ShotSummaryJson {
+        folder: shot.folder.clone(),
+        stem: shot.stem.clone(),
+        kind: shot_kind_label(shot.kind),
+        total_bytes: shot.total_bytes,
+        size_human: format_bytes(shot.total_bytes),
+        file_count: shot.files.len(),
+    }
+}
+
+/// Builds the structured JSON report for `cardcull --scan --json`.
+pub fn build_scan_json(inv: CardInventory, rej: RejectedInventory) -> ScanReportJson {
+    let st = inv.stats
+    let by_size = build_view_indices(inv.shots.view_of(), .SizeDesc, .VideosOnly)
+    let limit = if by_size.len() < 5 { by_size.len() } else { 5 }
+    let largest_videos: Vec<ShotSummaryJson> = []
+    for i in 0..limit {
+        largest_videos.push(make_shot_summary_json(inv.shots[by_size[i]]))
+    }
+
+    ScanReportJson {
+        card_root: inv.card_root.clone(),
+        stats: ScanStatsJson {
+            shots: st.total_shots,
+            pairs: st.pair_count,
+            jpeg_only: st.jpeg_only_count,
+            raw_only: st.raw_only_count,
+            videos: st.video_count,
+            burst_clusters: st.burst_clusters,
+            total_bytes: st.total_bytes,
+            video_bytes: st.video_bytes,
+            photo_bytes: st.photo_bytes,
+        },
+        rejected: RejectedSummaryJson {
+            shots: rej.total_shots,
+            files: rej.total_files,
+            total_bytes: rej.total_bytes,
+        },
+        largest_videos,
+    }
+}
+
+/// Builds the structured JSON report for `cardcull --largest [N] --json`.
+pub fn build_largest_json(inv: CardInventory, limit: u64, filter_mode: FilterMode) -> LargestReportJson {
+    let by_size = build_view_indices(inv.shots.view_of(), .SizeDesc, filter_mode)
+    let take = if by_size.len() < limit { by_size.len() } else { limit }
+    let items: Vec<ShotSummaryJson> = []
+    for i in 0..take {
+        items.push(make_shot_summary_json(inv.shots[by_size[i]]))
+    }
+
+    LargestReportJson {
+        card_root: inv.card_root.clone(),
+        limit,
+        filter: rej_filter_label(filter_mode),
+        total_matching: by_size.len(),
+        shots: items,
+    }
+}
+
+/// Formats the human-readable report for `cardcull --scan`.
+pub fn format_scan_text(inv: CardInventory, rej: RejectedInventory) -> str {
+    let st = inv.stats
+    let out = std.bytes.Bytes.new()
+    out.push_str("Card: ${inv.card_root}\n")
+    out.push_str("  Total shots:    ${st.total_shots} (${format_bytes(st.total_bytes)})\n")
+    out.push_str("  RAW+JPG pairs:  ${st.pair_count}\n")
+    out.push_str("  JPG only:       ${st.jpeg_only_count}\n")
+    out.push_str("  RAW only:       ${st.raw_only_count}\n")
+    out.push_str("  Videos:         ${st.video_count} (${format_bytes(st.video_bytes)})\n")
+    out.push_str("  Burst clusters: ${st.burst_clusters}\n")
+    if rej.total_files > 0 {
+        out.push_str("  Rejected:       ${rej.total_shots} shots (${rej.total_files} files, ${format_bytes(rej.total_bytes)} saved)\n")
+    }
+
+    let by_size = build_view_indices(inv.shots.view_of(), .SizeDesc, .VideosOnly)
+    if !by_size.is_empty() {
+        out.push_str("\nLargest videos:\n")
+        let limit = if by_size.len() < 5 { by_size.len() } else { 5 }
+        for i in 0..limit {
+            let s = inv.shots[by_size[i]]
+            let label = rej_format_shot_label(s.folder, s.stem)
+            out.push_str("  ${format_bytes(s.total_bytes)}  $label\n")
+        }
+    }
+
+    match try out.to_str() {
+        .Ok(text) => move text
+        .Err(_e) => ""
+    }
+}
+
+/// Formats the human-readable report for `cardcull --rejected`.
+pub fn format_rejected_text(rej: RejectedInventory) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Rejected on ${rej.card_root}:\n")
+    out.push_str("  Directory:      ${rej.rejected_dir}\n")
+    out.push_str("  Rejected shots: ${rej.total_shots} (${rej.total_files} files, ${format_bytes(rej.total_bytes)} saved)\n")
+
+    if !rej.shots.is_empty() {
+        out.push_str("\n")
+        for s in rej.shots {
+            let label = rej_format_shot_label(s.folder, s.stem)
+            let names: Vec<str> = []
+            for f in s.files {
+                names.push(f.filename.clone())
+            }
+            let joined = std.text.join(names, ", ")
+            out.push_str("  ${format_bytes(s.total_bytes)}  [${s.kind}]  $label ($joined)\n")
+        }
+    }
+
+    match try out.to_str() {
+        .Ok(text) => move text
+        .Err(_e) => ""
+    }
+}
+
+/// Formats the human-readable report for `cardcull --largest`.
+pub fn format_largest_text(inv: CardInventory, limit: u64, filter_mode: FilterMode) -> str {
+    let by_size = build_view_indices(inv.shots.view_of(), .SizeDesc, filter_mode)
+    let take = if by_size.len() < limit { by_size.len() } else { limit }
+    let filter_name = rej_filter_label(filter_mode)
+    let out = std.bytes.Bytes.new()
+    out.push_str("Largest shots on ${inv.card_root} (top $take of ${by_size.len()}, filter: $filter_name):\n")
+
+    for i in 0..take {
+        let s = inv.shots[by_size[i]]
+        let rank = i + 1
+        let kind = shot_kind_label(s.kind)
+        let label = rej_format_shot_label(s.folder, s.stem)
+        let file_word = if s.files.len() == 1 { "file" } else { "files" }
+        out.push_str("  $rank.  ${format_bytes(s.total_bytes)}  [$kind]  $label (${s.files.len()} $file_word)\n")
+    }
+
+    match try out.to_str() {
+        .Ok(text) => move text
+        .Err(_e) => ""
+    }
+}
+
+/// Formats the human-readable report for `cardcull --restore` / `cardcull --restore-all`.
+pub fn format_restore_text(report: RestoreReport, query: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    if report.matched_shots == 0 {
+        if query is .Some(q) {
+            out.push_str("No rejected shot matching '$q' found in ${report.card_root}/_Rejected.\n")
+        } else {
+            out.push_str("No rejected files to restore in ${report.card_root}.\n")
+        }
+        return match try out.to_str() {
+            .Ok(text) => move text
+            .Err(_e) => ""
+        }
+    }
+
+    let shot_word = if report.restored_shots == 1 { "shot" } else { "shots" }
+    let file_word = if report.restored_files == 1 { "file" } else { "files" }
+    out.push_str("Restored ${report.restored_shots} $shot_word (${report.restored_files} $file_word, ${format_bytes(report.restored_bytes)}) to ${report.restore_root}\n")
+    for m in report.restored {
+        out.push_str("  restored  ${m.restored_path} (${format_bytes(m.bytes)})\n")
+    }
+    if !report.conflicts.is_empty() {
+        let skip_word = if report.skipped_shots == 1 { "shot" } else { "shots" }
+        out.push_str("Skipped ${report.skipped_shots} $skip_word to avoid overwriting existing files:\n")
+        for c in report.conflicts {
+            out.push_str("  skipped   ${c.dest_path} (${c.reason}; kept ${c.rejected_path})\n")
+        }
+    }
+
+    match try out.to_str() {
+        .Ok(text) => move text
+        .Err(_e) => ""
+    }
+}

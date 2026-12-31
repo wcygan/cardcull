@@ -1,0 +1,516 @@
+namespace cardcull
+
+@derive(Eq, Show, Copy)
+pub enum ShotKind {
+    PhotoPair
+    PhotoJpeg
+    PhotoRaw
+    Video
+}
+
+@derive(Eq, Show, Copy)
+pub enum ShotDecision {
+    Undecided
+    Kept
+    Rejected
+}
+
+@derive(Eq, Show, Copy)
+pub enum SortMode {
+    CaptureTime
+    SizeDesc
+}
+
+@derive(Eq, Show, Copy)
+pub enum FilterMode {
+    All
+    VideosOnly
+    PairsOnly
+}
+
+/// One logical shot on a camera card (e.g. a paired JPG+NEF, a standalone JPG/NEF, or a MOV clip).
+@derive(Eq, Show)
+pub struct Shot {
+    pub folder: str
+    pub stem: str
+    pub kind: ShotKind
+    pub preview_path: str
+    pub files: Vec<str>
+    pub total_bytes: u64
+    pub capture_secs: i64
+    pub capture_label: str
+    pub orientation: u16
+    pub burst_id: u64 = 0
+    pub burst_pos: u64 = 0
+    pub burst_len: u64 = 0
+    pub decision: ShotDecision = .Undecided
+}
+
+@derive(Eq, Show)
+pub struct MovedFile {
+    pub original_path: str
+    pub rejected_path: str
+}
+
+/// Undoable zero-copy move record for one rejected shot (all paired files moved together).
+@derive(Eq, Show)
+pub struct RejectRecord {
+    pub shot_index: u64
+    pub total_bytes: u64
+    pub moved: Vec<MovedFile>
+}
+
+@derive(Eq, Show)
+pub struct CardStats {
+    pub total_shots: u64 = 0
+    pub pair_count: u64 = 0
+    pub jpeg_only_count: u64 = 0
+    pub raw_only_count: u64 = 0
+    pub video_count: u64 = 0
+    pub burst_clusters: u64 = 0
+    pub total_bytes: u64 = 0
+    pub video_bytes: u64 = 0
+    pub photo_bytes: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct CardInventory {
+    pub card_root: str
+    pub shots: Vec<Shot>
+    pub stats: CardStats
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn split_stem_ext(filename: str) -> (str, str) {
+    let last_dot: Option<u64> = .None
+    for i in 0..filename.len() {
+        if filename.byte(i) == 46u8 {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot) = last_dot else { return (filename.clone(), "") }
+    if dot == 0 || dot + 1 >= filename.len() {
+        return (filename.clone(), "")
+    }
+    let stem = filename[0..dot].clone()
+    let ext = ascii_lower(filename[(dot + 1)..filename.len()].clone())
+    (stem, ext)
+}
+
+priv fn is_jpeg_ext(ext: str) -> bool {
+    ext == "jpg" || ext == "jpeg" || ext == "hif"
+}
+
+priv fn is_raw_ext(ext: str) -> bool {
+    ext == "nef" || ext == "nrw" || ext == "dng" || ext == "cr2" || ext == "cr3" || ext == "arw" || ext == "raf"
+}
+
+priv fn is_video_ext(ext: str) -> bool {
+    ext == "mov" || ext == "mp4" || ext == "avi"
+}
+
+priv fn is_rejected_dir(name: str) -> bool {
+    ascii_lower(name) == "_rejected"
+}
+
+priv fn is_hidden_name(name: str) -> bool {
+    name.is_empty() || name.starts_with(".")
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Discovers mounted camera cards containing a `DCIM` directory under `volumes_dir` (e.g. `/Volumes`).
+pub fn discover_cards(volumes_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let cards: Vec<str> = []
+    let entries = try { std.sys.Fs.list(volumes_dir)? } catch { std.sys.IoError { .. } => return cards }
+    for entry in entries {
+        if is_hidden_name(entry.name) { continue }
+        let vol_path = std.path.join(volumes_dir, entry.name)
+        let dcim_upper = std.path.join(vol_path, "DCIM")
+        let dcim_lower = std.path.join(vol_path, "dcim")
+        if path_exists(dcim_upper) || path_exists(dcim_lower) {
+            cards.push(vol_path)
+        }
+    }
+    cards.sort()
+    cards
+}
+
+priv struct RawFileEntry {
+    pub folder: str
+    pub stem: str
+    pub stem_lower: str
+    pub ext: str
+    pub full_path: str
+    pub bytes: u64
+    pub mtime_secs: i64
+}
+
+/// Maximum number of header bytes read per photo during card scanning (128 KiB).
+pub const HEADER_READ_BYTES: u64 = 131_072
+
+/// Reads at most `max_bytes` from offset 0 of `path` using `std.sys.Fs.open` + `read_at` (`pread`).
+pub fn read_file_prefix(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return .None }
+    let size_res = try std.sys.Fs.size(fd)
+    let to_read: u64 = match size_res {
+        .Ok(file_len) => if file_len < max_bytes { file_len } else { max_bytes }
+        .Err(_e) => max_bytes
+    }
+    if to_read == 0 {
+        match try std.sys.Fs.close(move fd) {
+            .Ok(()) => {}
+            .Err(_e) => {}
+        }
+        return .Some([])
+    }
+    let buf = std.bytes.Bytes.with_capacity(to_read)
+    let read_res = try std.sys.Fs.read_at(fd, 0, to_read, mut buf)
+    match try std.sys.Fs.close(move fd) {
+        .Ok(()) => {}
+        .Err(_e) => {}
+    }
+    if read_res is .Err(_e) { return .None }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+/// Reads EXIF orientation and DateTimeOriginal from only the first 128 KiB of a JPEG/NEF file.
+pub fn read_header_exif(path: str) -> ExifInfo needs { std.sys.Fs } {
+    let .Some(prefix) = read_file_prefix(path, HEADER_READ_BYTES) else { return ExifInfo {} }
+    read_exif_info(prefix.view_of())
+}
+
+priv fn collect_dir_files(dir_path: str, folder_label: str, mut out: Vec<RawFileEntry>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir_path)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if is_hidden_name(entry.name) || is_rejected_dir(entry.name) { continue }
+        let full = std.path.join(dir_path, entry.name)
+        let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind is .Dir {
+            let sub_label = if folder_label.is_empty() {
+                entry.name.clone()
+            } else {
+                std.path.join(folder_label, entry.name)
+            }
+            collect_dir_files(full, sub_label, mut out)
+        } else if st.kind is .File {
+            let (stem, ext) = split_stem_ext(entry.name)
+            if !is_jpeg_ext(ext) && !is_raw_ext(ext) && !is_video_ext(ext) {
+                continue
+            }
+            let mtime_secs = st.modified.ns / 1_000_000_000
+            out.push(RawFileEntry {
+                folder: folder_label.clone(),
+                stem_lower: ascii_lower(stem),
+                stem,
+                ext,
+                full_path: full,
+                bytes: st.len,
+                mtime_secs,
+            })
+        }
+    }
+}
+
+priv fn resolve_scan_root(card_root: str) -> str needs { std.sys.Fs } {
+    let dcim_upper = std.path.join(card_root, "DCIM")
+    if path_exists(dcim_upper) { return dcim_upper }
+    let dcim_lower = std.path.join(card_root, "dcim")
+    if path_exists(dcim_lower) { return dcim_lower }
+    card_root.clone()
+}
+
+/// Scans a camera card (`DCIM/` if present, else `card_root`), pairing RAW+JPEG shots and clustering bursts.
+pub fn scan_card(card_root: str) -> CardInventory needs { std.sys.Fs } {
+    let scan_root = resolve_scan_root(card_root)
+    let entries: Vec<RawFileEntry> = []
+    collect_dir_files(scan_root, "", mut entries)
+
+    // Group by (folder_lower, stem_lower) while keeping videos separate from photo pairs.
+    let key_to_idx: Map<str, u64> = Map.new()
+    let shots: Vec<Shot> = []
+
+    for e in entries {
+        let is_vid = is_video_ext(e.ext)
+        let group_prefix = if is_vid { "v:" } else { "p:" }
+        let key = "$group_prefix${ascii_lower(e.folder)}/${e.stem_lower}"
+
+        if key_to_idx.lookup(key) is .Some(idx) {
+            // Merge into existing photo shot (e.g. pairing JPG + NEF)
+            let cur = shots.get_cloned(idx)
+            if cur is .Some(existing) {
+                let updated = existing
+                updated.files.push(e.full_path.clone())
+                updated.total_bytes += e.bytes
+                if is_jpeg_ext(e.ext) {
+                    updated.preview_path = e.full_path.clone()
+                    if updated.kind is .PhotoRaw {
+                        updated.kind = .PhotoPair
+                    }
+                } else if is_raw_ext(e.ext) {
+                    if updated.kind is .PhotoJpeg {
+                        updated.kind = .PhotoPair
+                    }
+                }
+                let _ = try shots.replace(idx, move updated)
+            }
+        } else {
+            let kind: ShotKind = if is_vid {
+                .Video
+            } else if is_jpeg_ext(e.ext) {
+                .PhotoJpeg
+            } else {
+                .PhotoRaw
+            }
+            let files: Vec<str> = []
+            files.push(e.full_path.clone())
+            let exif = if is_vid { ExifInfo {} } else { read_header_exif(e.full_path) }
+            let cap_secs = match exif.timestamp_secs {
+                .Some(ts) => ts
+                .None => e.mtime_secs
+            }
+            let cap_label = match exif.datetime_original {
+                .Some(dt) => dt
+                .None => ""
+            }
+            let idx = shots.len()
+            key_to_idx.insert(move key, idx)
+            shots.push(Shot {
+                folder: e.folder.clone(),
+                stem: e.stem.clone(),
+                kind,
+                preview_path: e.full_path.clone(),
+                files,
+                total_bytes: e.bytes,
+                capture_secs: cap_secs,
+                capture_label: cap_label,
+                orientation: exif.orientation,
+            })
+        }
+    }
+
+    // Sort in capture-time order (tie-break by folder + stem)
+    shots.sort_by { a, b =>
+        if a.capture_secs < b.capture_secs {
+            .Less
+        } else if a.capture_secs > b.capture_secs {
+            .Greater
+        } else if a.folder < b.folder {
+            .Less
+        } else if a.folder > b.folder {
+            .Greater
+        } else if a.stem < b.stem {
+            .Less
+        } else if a.stem > b.stem {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    // Cluster consecutive non-video shots taken <= 2 seconds apart into bursts
+    let burst_clusters: u64 = 0
+    let i: u64 = 0
+    while i < shots.len() {
+        let is_photo = match shots[i].kind {
+            .Video => false
+            _ => true
+        }
+        if !is_photo {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < shots.len() {
+            let next_is_photo = match shots[j].kind {
+                .Video => false
+                _ => true
+            }
+            if !next_is_photo { break }
+            let dt = shots[j].capture_secs - shots[j - 1].capture_secs
+            if dt <= 2 && dt >= 0 {
+                j += 1
+            } else {
+                break
+            }
+        }
+        let run_len = j - i
+        if run_len >= 2 {
+            burst_clusters += 1
+            let bid = burst_clusters
+            for k in 0..run_len {
+                let idx = i + k
+                if shots.get_cloned(idx) is .Some(s) {
+                    let s2 = s
+                    s2.burst_id = bid
+                    s2.burst_pos = k + 1
+                    s2.burst_len = run_len
+                    let _ = try shots.replace(idx, move s2)
+                }
+            }
+        }
+        i = j
+    }
+
+    let stats = CardStats { burst_clusters }
+    stats.total_shots = shots.len()
+    for s in shots {
+        stats.total_bytes += s.total_bytes
+        match s.kind {
+            .PhotoPair => {
+                stats.pair_count += 1
+                stats.photo_bytes += s.total_bytes
+            }
+            .PhotoJpeg => {
+                stats.jpeg_only_count += 1
+                stats.photo_bytes += s.total_bytes
+            }
+            .PhotoRaw => {
+                stats.raw_only_count += 1
+                stats.photo_bytes += s.total_bytes
+            }
+            .Video => {
+                stats.video_count += 1
+                stats.video_bytes += s.total_bytes
+            }
+        }
+    }
+
+    CardInventory {
+        card_root: card_root.clone(),
+        shots,
+        stats,
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    let .Some(idx) = last_slash else { return path.clone() }
+    path[(idx + 1)..path.len()].clone()
+}
+
+/// Atomically moves every file belonging to `shot` (e.g. `.JPG` + `.NEF`) to `<card_root>/_Rejected/<folder>/`.
+/// Never deletes files and never copies data to the Mac SSD.
+pub fn reject_shot(card_root: str, shot_index: u64, shot: Shot) -> RejectRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rej_root = std.path.join(card_root, "_Rejected")
+    let dest_dir = if shot.folder.is_empty() {
+        rej_root
+    } else {
+        std.path.join(rej_root, shot.folder)
+    }
+    std.sys.Fs.make_dir_all(dest_dir)?
+
+    let moved: Vec<MovedFile> = []
+    for src in shot.files {
+        let leaf = basename(src)
+        let dst = std.path.join(dest_dir, leaf)
+        let res = try std.sys.Fs.rename(src, dst)
+        if res is .Err(err) {
+            // Roll back any paired file already moved so pairs stay atomic
+            while !moved.is_empty() {
+                let prev = try { moved.pop()? } catch { NotFound => break }
+                let _ = try std.sys.Fs.rename(prev.rejected_path, prev.original_path)
+            }
+            fail err
+        }
+        moved.push(MovedFile {
+            original_path: src.clone(),
+            rejected_path: dst,
+        })
+    }
+
+    RejectRecord {
+        shot_index,
+        total_bytes: shot.total_bytes,
+        moved,
+    }
+}
+
+/// Restores every file in `record` from `_Rejected/` back to its original path on the card.
+pub fn undo_reject(record: RejectRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for item in record.moved {
+        std.sys.Fs.rename(item.rejected_path, item.original_path)?
+    }
+}
+
+/// Computes the filtered and sorted view of shot indices into `shots`.
+pub fn build_view_indices(shots: [Shot], sort_mode: SortMode, filter_mode: FilterMode) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    for i in 0..shots.len() {
+        let include = match filter_mode {
+            .All => true
+            .VideosOnly => shots[i].kind is .Video
+            .PairsOnly => shots[i].kind is .PhotoPair
+        }
+        if include {
+            indices.push(i)
+        }
+    }
+    if sort_mode is .SizeDesc {
+        indices.sort_by { a, b =>
+            let sa = shots[a].total_bytes
+            let sb = shots[b].total_bytes
+            if sa > sb {
+                .Less
+            } else if sa < sb {
+                .Greater
+            } else if a < b {
+                .Less
+            } else if a > b {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+    indices
+}
+
+/// Formats a byte count cleanly (e.g. `50.3 GB`, `34.2 MB`, `412 KB`).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes >= 1_000_000_000 {
+        let tenths = (bytes * 10) / 1_000_000_000
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return "$whole.$frac GB"
+    }
+    if bytes >= 1_000_000 {
+        let tenths = (bytes * 10) / 1_000_000
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return "$whole.$frac MB"
+    }
+    if bytes >= 1_000 {
+        let kb = bytes / 1_000
+        return "$kb KB"
+    }
+    "$bytes B"
+}
+
+pub fn shot_kind_label(kind: ShotKind) -> str {
+    match kind {
+        .PhotoPair => "RAW+JPG"
+        .PhotoJpeg => "JPG"
+        .PhotoRaw => "RAW"
+        .Video => "VIDEO"
+    }
+}

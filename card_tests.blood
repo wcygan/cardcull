@@ -1,0 +1,509 @@
+namespace cardcull
+
+priv fn make_tiny_jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for _i in 0..64 {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255u8)
+    }
+    let img = image.Image { w: 8u32, h: 8u32, pixels }
+    match try image.jpeg_encode(img, 90u32) {
+        .Ok(encoded) => move encoded
+        .Err(_e) => []
+    }
+}
+
+/// Builds a synthetic little-endian TIFF/NEF buffer with EXIF orientation, DateTimeOriginal, and embedded JPEG.
+priv fn make_synthetic_nef(jpeg: [u8], orientation: u16, dt: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // Header: "II", 42, IFD0 offset = 8
+    b.push_byte(0x49u8)
+    b.push_byte(0x49u8)
+    b.push_u16_le(42u16)
+    b.push_u32_le(8u32)
+
+    // IFD0 at offset 8: 4 entries (Orientation, DateTimeOriginal, JPEGInterchangeFormat, JPEGInterchangeFormatLength)
+    // Size = 2 + 4*12 + 4 = 54 bytes -> ends at offset 62
+    let dt_offset: u32 = 62u32
+    let dt_len: u32 = (dt.len() + 1).to_u32()
+    let jpeg_offset: u32 = dt_offset + dt_len
+
+    b.push_u16_le(4u16)
+
+    // Entry 1: Orientation (0x0112), SHORT (3), count=1, value=orientation
+    b.push_u16_le(0x0112u16)
+    b.push_u16_le(3u16)
+    b.push_u32_le(1u32)
+    b.push_u16_le(orientation)
+    b.push_u16_le(0u16)
+
+    // Entry 2: DateTimeOriginal (0x9003), ASCII (2), count=dt_len, offset=dt_offset
+    b.push_u16_le(0x9003u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(dt_len)
+    b.push_u32_le(dt_offset)
+
+    // Entry 3: JPEGInterchangeFormat (0x0201), LONG (4), count=1, value=jpeg_offset
+    b.push_u16_le(0x0201u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(jpeg_offset)
+
+    // Entry 4: JPEGInterchangeFormatLength (0x0202), LONG (4), count=1, value=jpeg.len()
+    b.push_u16_le(0x0202u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(jpeg.len().to_u32())
+
+    // Next IFD = 0
+    b.push_u32_le(0u32)
+
+    // DateTime ASCII + NUL
+    b.push_str(dt)
+    b.push_byte(0u8)
+
+    // Embedded JPEG bytes
+    b.push_bytes(jpeg)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "parse_exif_datetime_secs computes exact deltas across day boundary" {
+    let .Some(t1) = parse_exif_datetime_secs("2026:12:25 23:59:59") else { assert false }
+    let .Some(t2) = parse_exif_datetime_secs("2026:12:26 00:00:01") else { assert false }
+    assert t2 - t1 == 2
+    assert parse_exif_datetime_secs("not-a-date").is_none()
+}
+
+test "extract_embedded_jpeg and read_exif_info parse synthetic Nikon NEF" {
+    let jpeg = make_tiny_jpeg(220u8, 120u8, 40u8)
+    assert jpeg.len() > 20
+    let nef = make_synthetic_nef(jpeg.view_of(), 6u16, "2026:12:25 14:30:05")
+
+    let exif = read_exif_info(nef.view_of())
+    assert exif.orientation == 6u16
+    assert exif.datetime_original == .Some("2026:12:25 14:30:05")
+    assert exif.timestamp_secs.is_some()
+
+    let .Some(extracted) = extract_embedded_jpeg(nef.view_of()) else { assert false }
+    assert extracted.len() == jpeg.len()
+    assert extracted[0] == 0xFFu8
+    assert extracted[1] == 0xD8u8
+}
+
+test "scan_card pairs JPG+NEF, clusters bursts, skips _Rejected, and rejects/undoes atomically" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("cardcull-test-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try tmp.close() }
+
+        let root = tmp.path().clone()
+        let dcim1 = std.path.join(root, "DCIM/100NZ5_2")
+        let dcim2 = std.path.join(root, "DCIM/101NZ5_2")
+        let rej_dir = std.path.join(root, "_Rejected")
+        let _ = try {
+            std.sys.Fs.make_dir_all(dcim1)?
+            std.sys.Fs.make_dir_all(dcim2)?
+            std.sys.Fs.make_dir_all(rej_dir)?
+
+            let jpg1 = make_tiny_jpeg(240u8, 240u8, 240u8)
+            let nef1 = make_synthetic_nef(jpg1.view_of(), 1u16, "2026:12:25 10:00:00")
+            let nef2 = make_synthetic_nef(jpg1.view_of(), 1u16, "2026:12:25 10:00:01")
+            let nef3 = make_synthetic_nef(jpg1.view_of(), 1u16, "2026:12:25 10:05:00")
+
+            // Pair 1 in folder 100NZ5_2 (burst 1/2)
+            std.sys.Fs.write(std.path.join(dcim1, "DSC_0001.JPG"), jpg1)?
+            std.sys.Fs.write(std.path.join(dcim1, "DSC_0001.NEF"), nef1)?
+
+            // Standalone NEF 2 in folder 100NZ5_2 (burst 2/2, 1s later)
+            std.sys.Fs.write(std.path.join(dcim1, "DSC_0002.NEF"), nef2)?
+
+            // Standalone NEF 3 in folder 101NZ5_2 (5 min later, not in burst)
+            std.sys.Fs.write(std.path.join(dcim2, "DSC_0001.NEF"), nef3)?
+
+            // Video clip (largest file)
+            let vid_bytes: Vec<u8> = []
+            for _i in 0..8192 { vid_bytes.push(0u8) }
+            std.sys.Fs.write(std.path.join(dcim1, "DSC_0010.MOV"), vid_bytes)?
+
+            // Hidden AppleDouble file and pre-existing rejected file (both must be ignored)
+            std.sys.Fs.write(std.path.join(dcim1, "._DSC_0001.JPG"), jpg1)?
+            std.sys.Fs.write(std.path.join(rej_dir, "OLD.JPG"), jpg1)?
+        } catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let inv = scan_card(root)
+        assert inv.stats.total_shots == 4
+        assert inv.stats.pair_count == 1
+        assert inv.stats.raw_only_count == 2
+        assert inv.stats.video_count == 1
+
+        // Size-descending sort puts the 8 KB video first
+        let by_size = build_view_indices(inv.shots.view_of(), .SizeDesc, .All)
+        assert inv.shots[by_size[0]].kind is .Video
+
+        // Find the RAW+JPG pair and test atomic reject + undo
+        let pair_idx: Option<u64> = .None
+        for i in 0..inv.shots.len() {
+            if inv.shots[i].kind is .PhotoPair {
+                pair_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(pi) = pair_idx else { assert false }
+        let .Some(pair_shot) = inv.shots.get_cloned(pi) else { assert false }
+        assert pair_shot.files.len() == 2
+
+        let rec = try { reject_shot(root, pi, pair_shot)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert rec.moved.len() == 2
+        assert !(std.sys.Fs.exists(std.path.join(dcim1, "DSC_0001.JPG"))?)
+        assert !(std.sys.Fs.exists(std.path.join(dcim1, "DSC_0001.NEF"))?)
+        assert std.sys.Fs.exists(std.path.join(root, "_Rejected/100NZ5_2/DSC_0001.JPG"))?
+        assert std.sys.Fs.exists(std.path.join(root, "_Rejected/100NZ5_2/DSC_0001.NEF"))?
+
+        // Undo moves both files straight back to DCIM
+        let _ = try { undo_reject(rec)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert std.sys.Fs.exists(std.path.join(dcim1, "DSC_0001.JPG"))?
+        assert std.sys.Fs.exists(std.path.join(dcim1, "DSC_0001.NEF"))?
+
+        // Test decoding the standalone NEF via embedded JPEG + histogram
+        let raw_idx: Option<u64> = .None
+        for i in 0..inv.shots.len() {
+            if inv.shots[i].kind is .PhotoRaw {
+                raw_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(ri) = raw_idx else { assert false }
+        let .Some(raw_shot) = inv.shots.get_cloned(ri) else { assert false }
+        let .Some(fast_prev) = decode_shot_preview(raw_shot, 400u32, 400u32, false) else { assert false }
+        assert fast_prev.width == 4u32
+        assert fast_prev.height == 4u32
+        assert fast_prev.histogram.peak > 0u32
+
+        let .Some(full_prev) = decode_shot_preview(raw_shot, 400u32, 400u32, true) else { assert false }
+        assert full_prev.width == 8u32
+        assert full_prev.height == 8u32
+        assert full_prev.histogram.peak > 0u32
+    }
+}
+
+priv fn make_solid_jpeg(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    let total = w.to_u64() * h.to_u64()
+    for i in 0..total {
+        // Slight per-pixel variation so larger images compress to distinctly larger JPEGs
+        let delta = (i % 17).to_u8()
+        pixels.push(if r > delta { r - delta } else { r })
+        pixels.push(g)
+        pixels.push(if b > delta { b - delta } else { b })
+        pixels.push(255u8)
+    }
+    let img = image.Image { w, h, pixels }
+    match try image.jpeg_encode(img, 92u32) {
+        .Ok(encoded) => move encoded
+        .Err(_e) => []
+    }
+}
+
+/// Builds a synthetic Nikon Z5 II-style NEF layout:
+/// - IFD0: Orientation, tiny thumbnail JPEG, SubIFDs array (3 entries), ExifIFD
+/// - ExifIFD: DateTimeOriginal
+/// - SubIFD[0]: full-res JPEG (largest valid JPEG)
+/// - SubIFD[1]: huge non-JPEG compressed RAW strip (must be rejected)
+/// - SubIFD[2]: medium preview JPEG
+priv fn make_synthetic_z5ii_layout(thumb: [u8], med: [u8], full: [u8], raw_strip_len: u64, orientation: u16, dt: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // TIFF header: "II", 42, IFD0 @ 8
+    b.push_byte(0x49u8)
+    b.push_byte(0x49u8)
+    b.push_u16_le(42u16)
+    b.push_u32_le(8u32)
+
+    // IFD0 @ 8: 5 entries -> size = 2 + 5*12 + 4 = 66 -> ends at 74
+    let subifd_arr_off: u32 = 74u32 // 3 * 4 = 12 bytes -> ends at 86
+    let exif_ifd_off: u32 = 86u32   // 1 entry -> 2 + 12 + 4 = 18 bytes -> ends at 104
+    let dt_len: u32 = (dt.len() + 1).to_u32()
+    let dt_off: u32 = 104u32
+    let sub0_off: u32 = dt_off + dt_len                 // 3 entries -> 2 + 36 + 4 = 42
+    let sub1_off: u32 = sub0_off + 42u32                // 3 entries -> 42
+    let sub2_off: u32 = sub1_off + 42u32                // 2 entries -> 2 + 24 + 4 = 30
+    let thumb_off: u32 = sub2_off + 30u32
+    let med_off: u32 = thumb_off + thumb.len().to_u32()
+    let full_off: u32 = med_off + med.len().to_u32()
+    let raw_off: u32 = full_off + full.len().to_u32()
+
+    // IFD0 (5 entries)
+    b.push_u16_le(5u16)
+    // 1. Orientation (0x0112)
+    b.push_u16_le(0x0112u16)
+    b.push_u16_le(3u16)
+    b.push_u32_le(1u32)
+    b.push_u16_le(orientation)
+    b.push_u16_le(0u16)
+    // 2. SubIFDs (0x014A), LONG, count=3
+    b.push_u16_le(0x014Au16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(3u32)
+    b.push_u32_le(subifd_arr_off)
+    // 3. JPEGInterchangeFormat (0x0201) -> thumb
+    b.push_u16_le(0x0201u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(thumb_off)
+    // 4. JPEGInterchangeFormatLength (0x0202) -> thumb.len()
+    b.push_u16_le(0x0202u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(thumb.len().to_u32())
+    // 5. ExifIFD (0x8769)
+    b.push_u16_le(0x8769u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(exif_ifd_off)
+    // Next IFD = 0
+    b.push_u32_le(0u32)
+
+    // SubIFD offset array @ 74
+    b.push_u32_le(sub0_off)
+    b.push_u32_le(sub1_off)
+    b.push_u32_le(sub2_off)
+
+    // ExifIFD @ 86 (1 entry: DateTimeOriginal)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0x9003u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(dt_len)
+    b.push_u32_le(dt_off)
+    b.push_u32_le(0u32)
+
+    // DateTimeOriginal ASCII + NUL @ 104
+    b.push_str(dt)
+    b.push_byte(0u8)
+
+    // SubIFD[0]: full-res JPEG + conflicting Orientation=8 (IFD0 orientation must win)
+    b.push_u16_le(3u16)
+    b.push_u16_le(0x0112u16)
+    b.push_u16_le(3u16)
+    b.push_u32_le(1u32)
+    b.push_u16_le(8u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0x0201u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(full_off)
+    b.push_u16_le(0x0202u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(full.len().to_u32())
+    b.push_u32_le(0u32)
+
+    // SubIFD[1]: huge non-JPEG RAW strip (Compression=34713, StripOffsets, StripByteCounts)
+    b.push_u16_le(3u16)
+    b.push_u16_le(0x0103u16)
+    b.push_u16_le(3u16)
+    b.push_u32_le(1u32)
+    b.push_u16_le(34713u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0x0111u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(raw_off)
+    b.push_u16_le(0x0117u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(raw_strip_len.to_u32())
+    b.push_u32_le(0u32)
+
+    // SubIFD[2]: medium JPEG
+    b.push_u16_le(2u16)
+    b.push_u16_le(0x0201u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(med_off)
+    b.push_u16_le(0x0202u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(med.len().to_u32())
+    b.push_u32_le(0u32)
+
+    // Payloads: thumb, med, full, non-JPEG RAW bytes
+    b.push_bytes(thumb)
+    b.push_bytes(med)
+    b.push_bytes(full)
+    for i in 0..raw_strip_len {
+        b.push_byte(if i == 0 { 0xD0u8 } else if i == 1 { 0x8Bu8 } else { 0x5Au8 })
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds a synthetic NEF whose largest preview lives inside a Nikon Type-3 MakerNote (`0x927C`) PreviewIFD (`0x0011`).
+priv fn make_synthetic_makernote_preview_nef(thumb: [u8], mn_preview: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // Outer TIFF header @ 0: "II", 42, IFD0 @ 8
+    b.push_byte(0x49u8)
+    b.push_byte(0x49u8)
+    b.push_u16_le(42u16)
+    b.push_u32_le(8u32)
+
+    // IFD0 @ 8: 3 entries (thumb off, thumb len, ExifIFD) -> 2 + 36 + 4 = 42 -> ends at 50
+    let exif_ifd_off: u32 = 50u32   // 1 entry (MakerNote 0x927C) -> 2 + 12 + 4 = 18 -> ends at 68
+    let thumb_off: u32 = 68u32
+    let mn_off: u32 = thumb_off + thumb.len().to_u32()
+
+    // MakerNote layout (relative to mbase = mn_off + 10):
+    //   0..8:   "II", 42, first_ifd=8
+    //   8..26:  MakerNote IFD (1 entry: 0x0011 PreviewIFD -> rel 26)
+    //   26..56: PreviewIFD (2 entries: 0x0201 -> rel 56, 0x0202 -> mn_preview.len())
+    //   56..:   mn_preview JPEG bytes
+    let mn_total_len: u32 = 10u32 + 56u32 + mn_preview.len().to_u32()
+
+    // IFD0
+    b.push_u16_le(3u16)
+    b.push_u16_le(0x0201u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(thumb_off)
+    b.push_u16_le(0x0202u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(thumb.len().to_u32())
+    b.push_u16_le(0x8769u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(exif_ifd_off)
+    b.push_u32_le(0u32)
+
+    // ExifIFD @ 50
+    b.push_u16_le(1u16)
+    b.push_u16_le(0x927Cu16)
+    b.push_u16_le(7u16)
+    b.push_u32_le(mn_total_len)
+    b.push_u32_le(mn_off)
+    b.push_u32_le(0u32)
+
+    // Tiny IFD0 thumb
+    b.push_bytes(thumb)
+
+    // Nikon Type-3 MakerNote header: "Nikon\0\x02\x11\x00\x00"
+    b.push_str("Nikon")
+    b.push_byte(0u8)
+    b.push_byte(2u8)
+    b.push_byte(0x11u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+
+    // MakerNote embedded TIFF header (mbase = mn_off + 10)
+    b.push_byte(0x49u8)
+    b.push_byte(0x49u8)
+    b.push_u16_le(42u16)
+    b.push_u32_le(8u32)
+
+    // MakerNote IFD @ rel 8 (1 entry: 0x0011 -> rel 26)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0x0011u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(26u32)
+    b.push_u32_le(0u32)
+
+    // PreviewIFD @ rel 26 (2 entries: 0x0201 -> rel 56, 0x0202 -> mn_preview.len())
+    b.push_u16_le(2u16)
+    b.push_u16_le(0x0201u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(56u32)
+    b.push_u16_le(0x0202u16)
+    b.push_u16_le(4u16)
+    b.push_u32_le(1u32)
+    b.push_u32_le(mn_preview.len().to_u32())
+    b.push_u32_le(0u32)
+
+    // PreviewIFD JPEG payload @ rel 56
+    b.push_bytes(mn_preview)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "format_bytes and fit_dimensions behave cleanly" {
+    assert format_bytes(50_300_000_000) == "50.3 GB"
+    assert format_bytes(34_200_000) == "34.2 MB"
+    assert format_bytes(412_000) == "412 KB"
+    let (w, h) = fit_dimensions(6000u32, 4000u32, 900u32, 620u32)
+    assert w == 900u32
+    assert h == 600u32
+}
+
+test "bounded 128 KiB header read parses EXIF without reading full large NEF" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("cardcull-bounded-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try tmp.close() }
+
+        let thumb = make_solid_jpeg(8u32, 8u32, 120u8, 120u8, 120u8)
+        let med = make_solid_jpeg(16u32, 12u32, 180u8, 120u8, 80u8)
+        let full = make_solid_jpeg(48u32, 32u32, 220u8, 160u8, 90u8)
+        assert full.len() > med.len()
+        assert med.len() > thumb.len()
+
+        // Pad with 256 KiB of non-JPEG RAW strip bytes so total file > 2x HEADER_READ_BYTES
+        let nef = make_synthetic_z5ii_layout(thumb.view_of(), med.view_of(), full.view_of(), 262_144, 6u16, "2026:12:27 10:45:08")
+        assert nef.len() > HEADER_READ_BYTES * 2
+
+        let nef_path = std.path.join(tmp.path().clone(), "DSC_Z5II.NEF")
+        let empty_path = std.path.join(tmp.path().clone(), "EMPTY.NEF")
+        let _ = try {
+            std.sys.Fs.write(nef_path, nef)?
+            std.sys.Fs.write(empty_path, [])?
+        } catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Prefix read must cap at exactly HEADER_READ_BYTES (128 KiB)
+        let .Some(prefix) = read_file_prefix(nef_path, HEADER_READ_BYTES) else { assert false }
+        assert prefix.len() == HEADER_READ_BYTES
+
+        let .Some(empty_prefix) = read_file_prefix(empty_path, HEADER_READ_BYTES) else { assert false }
+        assert empty_prefix.is_empty()
+
+        // EXIF parsed from 128 KiB prefix must match IFD0 Orientation=6 (ignoring SubIFD Orientation=8) and ExifIFD DateTimeOriginal
+        let exif = read_header_exif(nef_path)
+        assert exif.orientation == 6u16
+        assert exif.datetime_original == .Some("2026:12:27 10:45:08")
+        assert exif.timestamp_secs.is_some()
+
+        // Bounded file JPEG extractor must pick SubIFD[0] full JPEG and reject the 256 KiB non-JPEG RAW strip
+        let .Some(extracted_file) = extract_embedded_jpeg_from_file(nef_path) else { assert false }
+        assert extracted_file.len() == full.len()
+        assert extracted_file[0] == 0xFFu8
+        assert extracted_file[1] == 0xD8u8
+    }
+}
+
+test "Nikon Z5 II SubIFD layout and MakerNote PreviewIFD select largest valid JPEG" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("cardcull-nef-layout-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try tmp.close() }
+
+        let thumb = make_solid_jpeg(8u32, 8u32, 80u8, 80u8, 80u8)
+        let med = make_solid_jpeg(16u32, 12u32, 140u8, 100u8, 60u8)
+        let full = make_solid_jpeg(48u32, 32u32, 240u8, 200u8, 100u8)
+        assert full.len() > med.len()
+        assert med.len() > thumb.len()
+
+        // 1. Multi-SubIFD + giant non-JPEG RAW strip (in-memory)
+        let z5_bytes = make_synthetic_z5ii_layout(thumb.view_of(), med.view_of(), full.view_of(), 65_536, 1u16, "2026:12:27 11:00:00")
+        let .Some(z5_jpg) = extract_embedded_jpeg(z5_bytes.view_of()) else { assert false }
+        assert z5_jpg.len() == full.len()
+
+        let z5_exif = read_exif_info(z5_bytes.view_of())
+        // IFD0 Orientation=1 must not be overwritten by SubIFD[0] Orientation=8
+        assert z5_exif.orientation == 1u16
+        assert z5_exif.datetime_original == .Some("2026:12:27 11:00:00")
+
+        // 2. Nikon Type-3 MakerNote (0x927C) -> PreviewIFD (0x0011)
+        let mn_bytes = make_synthetic_makernote_preview_nef(thumb.view_of(), full.view_of())
+        let .Some(mn_jpg_mem) = extract_embedded_jpeg(mn_bytes.view_of()) else { assert false }
+        assert mn_jpg_mem.len() == full.len()
+
+        let mn_path = std.path.join(tmp.path().clone(), "DSC_MN.NEF")
+        let _ = try { std.sys.Fs.write(mn_path, mn_bytes)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some(mn_jpg_file) = extract_embedded_jpeg_from_file(mn_path) else { assert false }
+        assert mn_jpg_file.len() == full.len()
+    }
+}

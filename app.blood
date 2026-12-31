@@ -1,0 +1,584 @@
+namespace cardcull
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Next
+    Prev
+    Keep
+    Reject
+    Undo
+    ToggleZoom
+    ToggleHistogram
+    ToggleSort
+    CycleFilter
+    OpenCard
+    RevealInFinder
+    Quit
+}
+
+pub struct AppState {
+    pub inventory: CardInventory
+    pub view_indices: Vec<u64>
+    pub cursor: u64 = 0
+    pub sort_mode: SortMode = .CaptureTime
+    pub filter_mode: FilterMode = .All
+    pub zoom_full: bool = false
+    pub show_histogram: bool = true
+    pub undo_stack: Vec<RejectRecord> = []
+    pub kept_count: u64 = 0
+    pub rejected_count: u64 = 0
+    pub saved_bytes: u64 = 0
+    pub status_line: str = "Ready — press X to move rejects to _Rejected/, U to undo."
+    pub tex_id: ui.ImageId = ui.ImageId.none()
+    pub tex_w: u32 = 0u32
+    pub tex_h: u32 = 0u32
+    pub orig_w: u32 = 0u32
+    pub orig_h: u32 = 0u32
+    pub histogram: Histogram = empty_histogram()
+    pub loaded_shot_idx: Option<u64> = .None
+    pub loaded_zoom: bool = false
+    pub needs_reload: bool = true
+    pub want_open_picker: bool = false
+    pub want_reveal_finder: bool = false
+}
+
+pub fn new_app_state(move inventory: CardInventory) -> AppState {
+    let view_indices = build_view_indices(inventory.shots.view_of(), .CaptureTime, .All)
+    AppState {
+        inventory,
+        view_indices,
+    }
+}
+
+priv fn current_shot_index(s: AppState) -> Option<u64> {
+    if s.view_indices.is_empty() { return .None }
+    let idx = if s.cursor < s.view_indices.len() { s.cursor } else { s.view_indices.len() - 1 }
+    .Some(s.view_indices[idx])
+}
+
+priv fn rebuild_view(mut s: AppState) {
+    s.view_indices = build_view_indices(s.inventory.shots.view_of(), s.sort_mode, s.filter_mode)
+    if s.view_indices.is_empty() {
+        s.cursor = 0
+    } else if s.cursor >= s.view_indices.len() {
+        s.cursor = s.view_indices.len() - 1
+    }
+    s.needs_reload = true
+}
+
+priv fn advance_cursor(mut s: AppState) {
+    if s.view_indices.is_empty() { return }
+    if s.cursor + 1 < s.view_indices.len() {
+        s.cursor += 1
+        s.needs_reload = true
+    }
+}
+
+priv fn sync_preview_texture(mut sh: ui.Window, mut s: AppState) needs { ui.WindowHost, std.sys.Fs } {
+    if !s.needs_reload { return }
+    s.needs_reload = false
+    let .Some(shot_idx) = current_shot_index(s) else {
+        s.tex_w = 0u32
+        s.tex_h = 0u32
+        s.orig_w = 0u32
+        s.orig_h = 0u32
+        s.histogram = empty_histogram()
+        s.loaded_shot_idx = .None
+        return
+    }
+
+    if s.loaded_shot_idx is .Some(prev) {
+        if prev == shot_idx && s.loaded_zoom == s.zoom_full {
+            return
+        }
+    }
+
+    let .Some(shot) = s.inventory.shots.get_cloned(shot_idx) else { return }
+    if shot.decision is .Rejected || shot.kind is .Video {
+        s.tex_w = 0u32
+        s.tex_h = 0u32
+        s.orig_w = 0u32
+        s.orig_h = 0u32
+        s.histogram = empty_histogram()
+        s.loaded_shot_idx = .Some(shot_idx)
+        s.loaded_zoom = s.zoom_full
+        return
+    }
+
+    let max_w: u32 = if s.zoom_full { 1920u32 } else { 1120u32 }
+    let max_h: u32 = if s.zoom_full { 1280u32 } else { 720u32 }
+    if decode_shot_preview(shot, max_w, max_h, s.zoom_full) is .Some(prev) {
+        let new_id = sh.replace_image(s.tex_id, prev.rgba.view_of(), prev.width.to_u64(), prev.height.to_u64())
+        s.tex_id = new_id
+        s.tex_w = prev.width
+        s.tex_h = prev.height
+        s.orig_w = prev.orig_width
+        s.orig_h = prev.orig_height
+        s.histogram = prev.histogram
+        s.loaded_shot_idx = .Some(shot_idx)
+        s.loaded_zoom = s.zoom_full
+    } else {
+        s.tex_w = 0u32
+        s.tex_h = 0u32
+        s.orig_w = 0u32
+        s.orig_h = 0u32
+        s.histogram = empty_histogram()
+        s.loaded_shot_idx = .Some(shot_idx)
+        s.loaded_zoom = s.zoom_full
+        s.status_line = "Could not decode preview for this file."
+    }
+}
+
+priv fn handle_desktop_actions(mut s: AppState) needs { std.sys.Fs, ui.desktop.Host } {
+    if s.want_open_picker {
+        s.want_open_picker = false
+        let opts = ui.desktop.OpenFileOptions {
+            title: .Some("Select Camera Card or Photo Folder")
+            prompt: .Some("Open Card")
+            directory: .Some("/Volumes")
+            can_choose_files: false
+            can_choose_directories: true
+            allows_multiple: false
+        }
+        let picked: Option<Vec<str>> = match try ui.desktop.open_files(opts) {
+            .Ok(p) => move p
+            .Err(err) => {
+                s.status_line = "Could not open folder picker ($err)."
+                .None
+            }
+        }
+        if picked is .Some(paths) {
+            if !paths.is_empty() {
+                let root = paths[0].clone()
+                let inv = scan_card(root)
+                let count = inv.shots.len()
+                s.inventory = move inv
+                s.cursor = 0
+                s.undo_stack = []
+                s.kept_count = 0
+                s.rejected_count = 0
+                s.saved_bytes = 0
+                s.loaded_shot_idx = .None
+                s.status_line = "Loaded $count shots from $root"
+                rebuild_view(mut s)
+            }
+        }
+    }
+
+    if s.want_reveal_finder {
+        s.want_reveal_finder = false
+        if current_shot_index(s) is .Some(shot_idx) {
+            if s.inventory.shots.get_cloned(shot_idx) is .Some(shot) {
+                let target = if !shot.files.is_empty() { shot.files[0].clone() } else { shot.preview_path.clone() }
+                let reveal_res = try ui.desktop.reveal_file(target)
+                if reveal_res is .Err(err) {
+                    s.status_line = "Could not reveal file in Finder ($err)."
+                }
+            }
+        }
+    }
+}
+
+priv fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match move msg {
+        .Quit => cmds.quit()
+        .Next => advance_cursor(mut s)
+        .Prev => {
+            if s.cursor > 0 {
+                s.cursor -= 1
+                s.needs_reload = true
+            }
+        }
+        .Keep => {
+            if current_shot_index(s) is .Some(shot_idx) {
+                if s.inventory.shots.get_cloned(shot_idx) is .Some(shot) {
+                    if !(shot.decision is .Rejected) {
+                        let was_kept = shot.decision is .Kept
+                        let updated = shot
+                        updated.decision = .Kept
+                        let _ = try s.inventory.shots.replace(shot_idx, move updated)
+                        if !was_kept { s.kept_count += 1 }
+                        s.status_line = "Kept shot."
+                        advance_cursor(mut s)
+                    }
+                }
+            }
+        }
+        .Reject => {
+            if current_shot_index(s) is .Some(shot_idx) {
+                if s.inventory.shots.get_cloned(shot_idx) is .Some(shot) {
+                    if shot.decision is .Rejected {
+                        advance_cursor(mut s)
+                    } else {
+                        let was_kept = shot.decision is .Kept
+                        let name = shot.stem.clone()
+                        let nfiles = shot.files.len()
+                        let res = try {
+                            let rec = reject_shot(s.inventory.card_root, shot_idx, shot)?
+                            let bytes = rec.total_bytes
+                            s.undo_stack.push(move rec)
+                            if s.inventory.shots.get_cloned(shot_idx) is .Some(sh2) {
+                                let updated = sh2
+                                updated.decision = .Rejected
+                                let _ = try s.inventory.shots.replace(shot_idx, move updated)
+                            }
+                            if was_kept && s.kept_count > 0 { s.kept_count -= 1 }
+                            s.rejected_count += 1
+                            s.saved_bytes += bytes
+                            s.status_line = "Moved $name ($nfiles file(s), ${format_bytes(bytes)}) to _Rejected/"
+                            s.needs_reload = true
+                            advance_cursor(mut s)
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                s.status_line = "Failed to move $name to _Rejected/ (check card write permissions)."
+                            }
+                        }
+                        let _ = res
+                    }
+                }
+            }
+        }
+        .Undo => {
+            let rec_opt: Option<RejectRecord> = try { .Some(s.undo_stack.pop()?) } catch { NotFound => .None }
+            if rec_opt is .Some(rec) {
+                let shot_idx = rec.shot_index
+                let bytes = rec.total_bytes
+                let res = try {
+                    undo_reject(rec)?
+                    if s.inventory.shots.get_cloned(shot_idx) is .Some(sh) {
+                        let updated = sh
+                        updated.decision = .Undecided
+                        let _ = try s.inventory.shots.replace(shot_idx, move updated)
+                    }
+                    if s.rejected_count > 0 { s.rejected_count -= 1 }
+                    if s.saved_bytes >= bytes { s.saved_bytes -= bytes } else { s.saved_bytes = 0 }
+                    s.status_line = "Restored shot from _Rejected/ (${format_bytes(bytes)})."
+                    // Jump cursor back to restored shot if visible
+                    for i in 0..s.view_indices.len() {
+                        if s.view_indices[i] == shot_idx {
+                            s.cursor = i
+                            break
+                        }
+                    }
+                    s.loaded_shot_idx = .None
+                    s.needs_reload = true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        s.status_line = "Failed to restore shot from _Rejected/."
+                    }
+                }
+                let _ = res
+            } else {
+                s.status_line = "Nothing to undo."
+            }
+        }
+        .ToggleZoom => {
+            s.zoom_full = !s.zoom_full
+            s.needs_reload = true
+        }
+        .ToggleHistogram => {
+            s.show_histogram = !s.show_histogram
+        }
+        .ToggleSort => {
+            s.sort_mode = match s.sort_mode {
+                .CaptureTime => .SizeDesc
+                .SizeDesc => .CaptureTime
+            }
+            s.cursor = 0
+            s.status_line = match s.sort_mode {
+                .CaptureTime => "Sorted by capture time."
+                .SizeDesc => "Sorted largest first (great for tossing bad multi-GB videos)."
+            }
+            rebuild_view(mut s)
+        }
+        .CycleFilter => {
+            s.filter_mode = match s.filter_mode {
+                .All => .VideosOnly
+                .VideosOnly => .PairsOnly
+                .PairsOnly => .All
+            }
+            s.cursor = 0
+            rebuild_view(mut s)
+        }
+        .OpenCard => {
+            s.want_open_picker = true
+        }
+        .RevealInFinder => {
+            s.want_reveal_finder = true
+        }
+    }
+}
+
+priv fn draw_histogram_canvas(hist: Histogram, mut v: ui.View<Msg>) {
+    let cw: f32 = 248.0
+    let ch: f32 = 110.0
+    let st_box = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(16u8, 17u8, 20u8, 1.0))
+        border: .Some(ui.Color.srgb(48u8, 52u8, 60u8, 1.0))
+        border_w: 1.0
+        radius: 6.0
+    })
+    v.canvas_static_styled("hist", ui.Size { w: cw, h: ch }, st_box) { mut c =>
+        let peak = if hist.peak == 0u32 { 1.0 } else { hist.peak.to_f64().to_f32() }
+        let luma_ink = ui.Color.srgb(220u8, 224u8, 232u8, 0.85)
+        let hi_ink = ui.Color.srgb(245u8, 108u8, 92u8, 0.95)
+        let lo_ink = ui.Color.srgb(96u8, 165u8, 250u8, 0.95)
+        for i in 0..64 {
+            let val = hist.luma[i].to_f64().to_f32()
+            let frac = val / peak
+            let bar_h = frac * (ch - 10.0)
+            if bar_h > 0.5 {
+                let x = 4.0 + i.to_f64().to_f32() * 3.75
+                let ink = if i >= 62 { hi_ink } else if i <= 1 { lo_ink } else { luma_ink }
+                c.line(
+                    ui.canvas.Pt { x, y: ch - 4.0 },
+                    ui.canvas.Pt { x, y: ch - 4.0 - bar_h },
+                    ui.canvas.StrokeStyle { width: 3.0, ink },
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_view(s: AppState, mut v: ui.View<Msg>) {
+    let none_mods = ui.Mods {}
+    v.key(.Left, none_mods, .Prev)
+    v.key(.Right, none_mods, .Next)
+    v.key(.Char { ch: 97u32 }, none_mods, .Prev)
+    v.key(.Char { ch: 100u32 }, none_mods, .Next)
+    v.key(.Char { ch: 107u32 }, none_mods, .Keep)
+    v.key(.Space, none_mods, .Keep)
+    v.key(.Char { ch: 120u32 }, none_mods, .Reject)
+    v.key(.Backspace, none_mods, .Reject)
+    v.key(.Delete, none_mods, .Reject)
+    v.key(.Char { ch: 117u32 }, none_mods, .Undo)
+    v.key(.Char { ch: 122u32 }, none_mods, .ToggleZoom)
+    v.key(.Char { ch: 104u32 }, none_mods, .ToggleHistogram)
+    v.key(.Char { ch: 115u32 }, none_mods, .ToggleSort)
+    v.key(.Char { ch: 102u32 }, none_mods, .CycleFilter)
+    v.key(.Char { ch: 111u32 }, none_mods, .RevealInFinder)
+    v.key(.Escape, none_mods, .Quit)
+    v.key(.Char { ch: 113u32 }, none_mods, .Quit)
+
+    let bg_root = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(15u8, 16u8, 19u8, 1.0))
+    })
+    let bg_bar = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(24u8, 26u8, 31u8, 1.0))
+        border: .Some(ui.Color.srgb(44u8, 48u8, 56u8, 1.0))
+        border_w: 1.0
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    let bg_panel = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(21u8, 23u8, 28u8, 1.0))
+        border: .Some(ui.Color.srgb(44u8, 48u8, 56u8, 1.0))
+        border_w: 1.0
+        pad: ui.Insets.all(14.0)
+    })
+    let st_title = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(242u8, 244u8, 248u8, 1.0))
+        font: ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD }
+    })
+    let st_muted = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(156u8, 163u8, 175u8, 1.0))
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let st_mono = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(212u8, 218u8, 228u8, 1.0))
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MONO }
+    })
+    let st_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(38u8, 42u8, 50u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(52u8, 58u8, 68u8, 1.0))
+        color: .Some(ui.Color.srgb(235u8, 238u8, 245u8, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
+    })
+    let st_keep = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(22u8, 101u8, 52u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(28u8, 126u8, 66u8, 1.0))
+        color: .Some(ui.Color.srgb(240u8, 253u8, 244u8, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD }
+    })
+    let st_reject = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(153u8, 27u8, 27u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(185u8, 28u8, 28u8, 1.0))
+        color: .Some(ui.Color.srgb(254u8, 242u8, 242u8, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD }
+    })
+    let st_badge = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(49u8, 46u8, 129u8, 1.0))
+        color: .Some(ui.Color.srgb(224u8, 231u8, 255u8, 1.0))
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD }
+    })
+
+    let sort_label = match s.sort_mode {
+        .CaptureTime => "Sort: Time (S)"
+        .SizeDesc => "Sort: Largest (S)"
+    }
+    let filter_label = match s.filter_mode {
+        .All => "Filter: All (F)"
+        .VideosOnly => "Filter: Videos (F)"
+        .PairsOnly => "Filter: RAW+JPG (F)"
+    }
+
+    v.col("root", ui.Box { style: bg_root, w: .Fill, h: .Fill }) { mut v =>
+        // Top bar
+        v.row("topbar", ui.Box { style: bg_bar, w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("top_left", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.label_styled("cardcull", st_title)
+                v.label_styled(s.inventory.card_root, st_muted)
+                if !s.view_indices.is_empty() {
+                    let pos = s.cursor + 1
+                    let total = s.view_indices.len()
+                    v.label_styled("$pos / $total", st_mono)
+                }
+            }
+            v.row("top_right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.button_styled("btn_sort", sort_label, st_btn, .ToggleSort)
+                v.button_styled("btn_filter", filter_label, st_btn, .CycleFilter)
+                v.button_styled("btn_hist", if s.show_histogram { "Hide Info (H)" } else { "Show Info (H)" }, st_btn, .ToggleHistogram)
+                v.button_styled("btn_open", "Open Card…", st_btn, .OpenCard)
+            }
+        }
+
+        // Main center stage + optional right inspector
+        v.row("main_row", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Center darkroom viewer
+            v.col("stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                if current_shot_index(s) is .Some(shot_idx) {
+                    if s.inventory.shots.get_cloned(shot_idx) is .Some(shot) {
+                        if shot.decision is .Rejected {
+                            v.label_styled("Moved to _Rejected/ — press U to undo or → for next.", st_title)
+                        } else if shot.kind is .Video {
+                            v.label_styled("VIDEO CLIP · ${shot.stem} · ${format_bytes(shot.total_bytes)}", st_title)
+                            v.label_styled("Folder: ${shot.folder}  |  Press O to reveal in Finder & Spacebar for QuickLook", st_muted)
+                            v.button_styled("btn_reveal_vid", "Reveal Video in Finder (O)", st_btn, .RevealInFinder)
+                        } else if !s.tex_id.is_none() && s.tex_w > 0u32 && s.tex_h > 0u32 {
+                            let (disp_w, disp_h) = fit_dimensions(s.tex_w, s.tex_h, 900u32, 620u32)
+                            v.image("preview_img", ui.Size { w: disp_w.to_f64().to_f32(), h: disp_h.to_f64().to_f32() }, s.tex_id)
+                        } else {
+                            v.label_styled("No embedded JPEG preview available for ${shot.stem}", st_muted)
+                        }
+                    }
+                } else {
+                    v.label_styled("No media files found. Click 'Open Card…' to choose an SD card or folder.", st_title)
+                }
+            }
+
+            // Right inspector sidebar
+            if s.show_histogram {
+                v.col("inspector", ui.Box { style: bg_panel, w: .Fixed { pt: 280.0 }, h: .Fill, gap: 12.0 }) { mut v =>
+                    v.label_styled("Shot Details", st_title)
+                    if current_shot_index(s) is .Some(shot_idx) {
+                        if s.inventory.shots.get_cloned(shot_idx) is .Some(shot) {
+                            v.row("badges", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.label_styled(shot_kind_label(shot.kind), st_badge)
+                                if shot.burst_len >= 2 {
+                                    v.label_styled("Burst ${shot.burst_pos}/${shot.burst_len}", st_badge)
+                                }
+                                let dec_txt = match shot.decision {
+                                    .Undecided => "Undecided"
+                                    .Kept => "Kept"
+                                    .Rejected => "Rejected"
+                                }
+                                v.label_styled(dec_txt, st_muted)
+                            }
+                            v.label_styled("${shot.folder}/${shot.stem}", st_mono)
+                            v.label_styled("Total size: ${format_bytes(shot.total_bytes)}", st_muted)
+                            if s.orig_w > 0u32 && s.orig_h > 0u32 {
+                                v.label_styled("Preview: ${s.orig_w}×${s.orig_h} ${if s.zoom_full { "(100%)" } else { "(Fast)" }}", st_muted)
+                            }
+                            if !shot.capture_label.is_empty() {
+                                v.label_styled("Captured: ${shot.capture_label}", st_muted)
+                            }
+                            v.label_styled("Files (${shot.files.len()}):", st_muted)
+                            for f in shot.files {
+                                v.label_styled(basename(f), st_mono)
+                            }
+                        }
+                    }
+
+                    v.label_styled("Luma Histogram", st_title)
+                    draw_histogram_canvas(s.histogram, mut v)
+                    v.label_styled("Highlights clipped: ${format_percent_tenths(s.histogram.highlight_clip_permille)}", st_muted)
+                    v.label_styled("Shadows clipped:    ${format_percent_tenths(s.histogram.shadow_clip_permille)}", st_muted)
+
+                    v.label_styled("Session", st_title)
+                    v.label_styled("Kept: ${s.kept_count}  ·  Rejected: ${s.rejected_count}", st_mono)
+                    v.label_styled("Space saved: ${format_bytes(s.saved_bytes)}", st_title)
+                    v.label_styled("Keys: ←/→ nav · K keep · X reject · U undo · Z zoom · S size · O Finder", st_muted)
+                }
+            }
+        }
+
+        // Bottom action bar
+        v.row("bottombar", ui.Box { style: bg_bar, w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.button_styled("btn_prev", "← Prev", st_btn, .Prev)
+                v.button_styled("btn_next", "Next →", st_btn, .Next)
+                v.button_styled("btn_keep", "Keep (K)", st_keep, .Keep)
+                v.button_styled("btn_reject", "Reject → _Rejected/ (X)", st_reject, .Reject)
+                v.button_styled("btn_undo", "Undo (U)", st_btn, .Undo)
+                v.button_styled("btn_zoom", if s.zoom_full { "Fast Fit (Z)" } else { "Full Res (Z)" }, st_btn, .ToggleZoom)
+                v.button_styled("btn_finder", "Finder (O)", st_btn, .RevealInFinder)
+            }
+            v.label_styled(s.status_line, st_muted)
+        }
+    }
+}
+
+/// Launches the native GPU darkroom window for `card_root`.
+pub fn run_gui(card_root: str) -> u8 needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    let inv = if card_root.is_empty() {
+        CardInventory { card_root: "(no card selected)", shots: [], stats: CardStats {} }
+    } else {
+        scan_card(card_root)
+    }
+    let state = new_app_state(move inv)
+    if card_root.is_empty() {
+        state.want_open_picker = true
+    }
+
+    let sh = ui.Window.open(
+        1280.0,
+        820.0,
+        "cardcull",
+        .Dark,
+        ui.SurfaceMode.Standard { min_w_pt: 960.0, min_h_pt: 640.0 },
+    )
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+    let wait_ms: u64 = 16
+    let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut w, wait_ms)
+
+    loop {
+        handle_desktop_actions(mut state)
+        sync_preview_texture(mut sh, mut state)
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw_view(state, mut w.draft)
+                let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut w, wait_ms)
+                drv = move next_d
+                pump = move next_p
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                update_state(mut state, move msg, mut sink)
+                ui.dispatch_commit(mut w, move sink)
+                pump = .Draw
+            }
+        }
+    }
+    0u8
+}
